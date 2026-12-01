@@ -1,0 +1,637 @@
+/* 民生日照 門口簽到（含刷臉）
+ * 名單、簽到紀錄都在 Google 試算表；這個網頁用金鑰透過試算表的 doPost 讀寫。
+ * 網頁程式裡沒有任何學員資料。臉部特徵只存在這台 iPad 的 Safari（localStorage）。
+ */
+(function () {
+  'use strict';
+
+  // ===== 可以調整的設定 =====
+  var QR_ENABLED = false;              // QR 卡掃描：改成 true 就開放
+  var FACE_HOURS = ['07:00', '12:00']; // 這段時間內才開鏡頭刷臉（其他時間鏡頭關閉，只能點名字）
+  var FACE_HOURS_ALL = ['06:00', '21:00']; // 工作人員設定裡切成「全天」時用這段
+  var TH = 0.40;                       // 距離要小於這個數字才算「像」
+  var MG = 0.08;                       // 而且要比第二像的人至少小這麼多
+  var MIN_SCORE = 0.6;                 // 偵測到「是一張臉」的把握要夠高
+  var MIN_FACE = 0.07;                 // 臉的寬度至少佔畫面寬度的 7%
+  var NEED = 3, WIN = 5;               // 最近 5 次裡有 3 次認成同一個人才算認出
+  var MAX_PER_PERSON = 10;             // 每人最多保留幾筆登錄
+  var BLOCK_AFTER_UNDO = 10 * 60000;   // 按「不是我」取消後，這張臉 10 分鐘內不再自動簽到
+
+  var K_CFG = 'minsheng-door-config-v1', K_FACES = 'minsheng-door-faces-v1', K_PHOTOS = 'minsheng-door-photos-v1';
+  var K_TEST = 'minsheng-facetest-v1';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var pad = function (n) { return ('0' + n).slice(-2); };
+  function hhmm() { var d = new Date(); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+  function sleep(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
+  function lsGet(k, def) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : def; } catch (e) { return def; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
+
+  var CFG = lsGet(K_CFG, {}) || {};
+  if (CFG.faceOn === undefined) CFG.faceOn = true;
+  var FACES = lsGet(K_FACES, {}) || {};
+  var PH = lsGet(K_PHOTOS, { ver: '', photos: {} }) || { ver: '', photos: {} };
+  var PHOTOS = PH.photos || {};
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+
+  var people = [], classes = [], date = '', wd = '', filter = '全部';
+  var lastId = null, lastHow = '', timer = null, busy = false, retryFn = null, viewsTimer = null, cur = 'home';
+  function find(id) { return people.filter(function (x) { return x.id === id; })[0]; }
+
+  // LINE 等 App 的內建瀏覽器會把字再放大；量一排字的寬度，把整頁縮回設計的大小
+  function fixTextZoom() {
+    try {
+      var probe = document.createElement('span'), root = 16;
+      probe.textContent = '中中中中中中中中中中';
+      probe.style.cssText = 'position:absolute;left:-9999px;top:0;visibility:hidden;white-space:nowrap;letter-spacing:0;line-height:1;font-size:1.25rem';
+      document.body.appendChild(probe);
+      for (var i = 0; i < 4; i++) {
+        var r = probe.getBoundingClientRect().width / 200;
+        if (!(r > 0) || Math.abs(r - 1) < 0.04) break;
+        root = Math.min(24, Math.max(8, root / r));
+        document.documentElement.style.fontSize = root + 'px';
+      }
+      probe.parentNode.removeChild(probe);
+    } catch (e) {}
+  }
+  fixTextZoom();
+
+  // ===== 連線設定（金鑰）=====
+  function validApi(u) {
+    if (/^https:\/\/script\.google\.com\/(a\/macros\/[\w.-]+\/|macros\/)s\/[\w-]+\/exec$/.test(u)) return true;
+    return /^(127\.0\.0\.1|localhost)$/.test(location.hostname) && /^http:\/\/(127\.0\.0\.1|localhost):\d+\/api$/.test(u); // 只給電腦上測試用
+  }
+  function parseSetup(s) {
+    var m = /#setup=([^&\s]+)&k=([A-Z2-9]{20})/.exec(s || '');
+    if (!m) return null;
+    var u = ''; try { u = decodeURIComponent(m[1]); } catch (e) { return null; }
+    return validApi(u) ? { url: u, key: m[2] } : null;
+  }
+  function saveCfg() { lsSet(K_CFG, CFG); }
+  function configured() { return !!(CFG.url && CFG.key); }
+  function takeSetupFromLink() {
+    var s = parseSetup(location.hash);
+    if (location.hash) { try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {} }
+    if (s) { CFG.url = s.url; CFG.key = s.key; saveCfg(); showErr(''); }
+    return !!s;
+  }
+  takeSetupFromLink();
+  window.addEventListener('hashchange', function () { if (takeSetupFromLink()) start(); });
+
+  // 呼叫試算表；25 秒沒有回應就當作失敗
+  function call(name, args) {
+    return new Promise(function (ok, fail) {
+      if (!configured()) { fail(new Error('這台 iPad 還沒設定')); return; }
+      var ctl = window.AbortController ? new AbortController() : null;
+      var t = setTimeout(function () { if (ctl) ctl.abort(); fail(new Error('等太久沒有回應')); }, 25000);
+      fetch(CFG.url, { method: 'POST', body: JSON.stringify({ key: CFG.key, fn: name, args: args || [] }), cache: 'no-store', redirect: 'follow', signal: ctl ? ctl.signal : undefined })
+        .then(function (r) { return r.text(); })
+        .then(function (txt) {
+          clearTimeout(t);
+          var o; try { o = JSON.parse(txt); } catch (e) { throw new Error('試算表沒有回應正確的資料（請確認部署的存取權是「任何人」）'); }
+          if (o.ok) ok(o.data);
+          else if (o.error === 'KEY') { showErr('金鑰不對或已更換，請工作人員重新設定這台 iPad'); fail(new Error('金鑰不對')); }
+          else fail(new Error(o.error || '未知的錯誤'));
+        })
+        .catch(function (e) { clearTimeout(t); fail(e && e.name === 'AbortError' ? new Error('等太久沒有回應') : e); });
+    });
+  }
+
+  function setClock() {
+    if (!date) return;
+    var d = date.slice(0, 4) + '年' + Number(date.slice(5, 7)) + '月' + Number(date.slice(8)) + '日', t = hhmm();
+    $('date').textContent = d; $('time').textContent = t; $('date2').textContent = d; $('time2').textContent = t;
+  }
+  function showErr(t) { $('err').textContent = t; $('err').hidden = !t; }
+
+  function show(v) {
+    cur = v;
+    ['setup', 'home', 'pick', 'done', 'board', 'admin'].forEach(function (n) { $('v-' + n).hidden = n !== v; });
+    $('bar').hidden = v === 'home' || v === 'setup';
+    $('barname').textContent = v === 'pick' ? '👇 請點您的名字' : '🧡 民生日照中心';
+    camWanted();
+  }
+  function goHome() { if (busy) return; clearTimeout(timer); filter = '全部'; boardCls = null; enr = null; show('home'); }
+
+  // ===== 班級看板 =====
+  var boardCls = null;
+  function openBoard(c) { boardCls = c; drawBoard(); show('board'); clearTimeout(timer); timer = setTimeout(goHome, 60000); }
+  function drawBoard() {
+    if (!boardCls) return;
+    var ps = people.filter(function (p) { return p.cls === boardCls; });
+    var here = ps.filter(function (p) { return p.time; }).sort(function (a, b) { return a.time < b.time ? -1 : 1; });
+    var miss = ps.filter(function (p) { return p.due && !p.time; });
+    $('b-title').textContent = boardCls + '班 即時看板';
+    $('b-inlab').textContent = '✅ 已簽到 ' + here.length + ' 人';
+    $('b-outlab').textContent = '⏳ 未到 ' + miss.length + ' 人';
+    [['b-in', here, 'y'], ['b-out', miss, 'n']].forEach(function (x) {
+      var box = $(x[0]); box.innerHTML = '';
+      if (!x[1].length) { var e = document.createElement('p'); e.className = 'none'; e.textContent = '（無）'; box.appendChild(e); }
+      x[1].forEach(function (p) {
+        var d = document.createElement('div'), b = document.createElement('b'); d.className = 'bp ' + x[2];
+        d.appendChild(avatar(p)); b.textContent = p.name; d.appendChild(b);
+        if (p.time) { var t = document.createElement('small'); t.textContent = p.time; d.appendChild(t); }
+        box.appendChild(d);
+      });
+    });
+  }
+
+  function render() {
+    setClock();
+    drawBoard();
+    $('counts').innerHTML = '';
+    classes.forEach(function (c) {
+      var box = document.createElement('button'), l = document.createElement('span'), n = document.createElement('b'), u = document.createElement('i');
+      l.textContent = c + '班';
+      n.textContent = people.filter(function (p) { return p.cls === c && p.time; }).length;
+      u.textContent = '人';
+      box.appendChild(l); box.appendChild(n); box.appendChild(u); $('counts').appendChild(box);
+      box.onclick = function () { openBoard(c); };
+    });
+
+    $('chips').innerHTML = '';
+    ['全部'].concat(classes).forEach(function (c) {
+      var b = document.createElement('button');
+      b.className = 'chip' + (c === filter ? ' on' : '');
+      b.textContent = c;
+      b.onclick = function () { filter = c; render(); $('grid').scrollTop = 0; pager(); };
+      $('chips').appendChild(b);
+    });
+
+    var keep = $('grid').scrollTop;
+    $('grid').innerHTML = '';
+    people.filter(function (p) { return filter === '全部' || p.cls === filter; }).forEach(function (p) {
+      var b = document.createElement('button');
+      b.className = 'person' + (p.time ? ' in' : '');
+      b.appendChild(avatar(p));
+      var nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = p.name;
+      b.appendChild(nm);
+      if (p.time) { var st = document.createElement('span'); st.className = 'st'; st.textContent = '✓ ' + p.time; b.appendChild(st); }
+      b.onclick = function () { checkIn(p.id, '點選姓名'); };
+      $('grid').appendChild(b);
+    });
+    for (var k = $('grid').children.length; k % 6; k++) { var f = document.createElement('div'); f.className = 'filler'; $('grid').appendChild(f); }
+    $('grid').scrollTop = keep;
+    pager();
+    if (cur === 'admin') renderAdmin();
+    rebuildGallery();
+  }
+
+  // 換頁：一頁就是畫面上看得到的那幾排
+  function pageH() { return $('grid').clientHeight; }
+  var rowH = 0, lastPageH = 0;
+  function layout() {
+    var g = $('grid'), rows = window.matchMedia('(orientation: portrait)').matches ? 3 : 2;
+    var gap = parseFloat(getComputedStyle(g).rowGap) || 14;
+    if (!g.clientHeight) return;
+    var h = (g.clientHeight - gap * rows) / rows;
+    if (Math.abs(h - rowH) > 0.5) {
+      var p = lastPageH ? Math.round(g.scrollTop / lastPageH) : 0;
+      rowH = h; g.style.gridAutoRows = h + 'px';
+      lastPageH = pageH();
+      g.scrollTop = p * lastPageH;
+    }
+  }
+  function pager() {
+    var g = $('grid');
+    if (!g.clientHeight) return;
+    layout();
+    var pages = Math.max(1, g.children.length / 6), c = Math.min(pages, Math.round(g.scrollTop / pageH()) + 1);
+    $('pg').textContent = c + ' / ' + pages;
+    $('prev').disabled = c <= 1; $('next').disabled = c >= pages;
+  }
+  function turn(d) {
+    var g = $('grid'), c = Math.round(g.scrollTop / pageH());
+    g.scrollTo({ top: (c + d) * pageH(), behavior: 'smooth' });
+  }
+
+  // 有照片顯示照片，沒有就顯示名字最後一個字
+  function avatar(p, lg) {
+    var a = document.createElement('span'); a.className = 'av' + (lg ? ' lg' : '');
+    var src = PHOTOS[p.name];
+    if (src && /^data:image\//.test(src)) { var i = document.createElement('img'); i.src = src; i.alt = ''; a.appendChild(i); }
+    else a.textContent = p.name.slice(-1);
+    return a;
+  }
+
+  function load() {
+    if (busy || !configured()) return;
+    call('getState').then(function (s) {
+      if (busy) return;
+      people = s.people; classes = s.classes; date = s.date; wd = s.wd;
+      showErr('');
+      render();
+    }).catch(function (e) { if (!/金鑰/.test(e && e.message)) showErr('連不上網路，請告知工作人員'); });
+  }
+  function loadPhotos() {
+    if (!configured()) return;
+    call('getPhotos', [PH.ver || '']).then(function (r) {
+      if (r.same || !r.photos) return;
+      PH = { ver: r.ver, photos: r.photos }; PHOTOS = r.photos; lsSet(K_PHOTOS, PH); render();
+    }).catch(function () {});
+  }
+
+  // 結果頁。state: wait 處理中 / ok 成功 / fail 失敗
+  function result(p, state, msg, sub, buttons, autoHomeMs) {
+    $('v-done').setAttribute('data-state', state);
+    var av = avatar(p, true); av.id = 'd-av'; $('d-av').replaceWith(av);
+    $('d-badge').textContent = state === 'ok' ? '✓' : state === 'fail' ? '✕' : '⋯';
+    $('d-who').textContent = p.name;
+    $('d-msg').textContent = msg;
+    $('d-sub').textContent = sub || '';
+    ['retry', 'undo', 'home2'].forEach(function (b) { $(b).hidden = buttons.indexOf(b) < 0; });
+    $('undo').textContent = lastHow === '刷臉' ? '🙅 不是我，取消簽到' : '按錯了，取消簽到';
+    show('done');
+    if (state === 'ok') $('d-av').classList.add('pop');
+    clearTimeout(timer);
+    if (autoHomeMs) timer = setTimeout(goHome, autoHomeMs);
+  }
+
+  function refreshViewsLater() {
+    clearTimeout(viewsTimer);
+    viewsTimer = setTimeout(function () { call('refreshViews').catch(function () {}); }, 3000);
+  }
+
+  // 簽到：先顯示「處理中」，試算表確認寫入後才顯示「簽到成功」
+  function checkIn(id, how) {
+    var p = find(id);
+    if (busy || !p) return;
+    lastId = id; lastHow = how;
+    if (p.time) { result(p, 'ok', '今天 ' + p.time + ' 已經簽到過了', '', ['undo', 'home2'], 5000); return; }
+    busy = true;
+    result(p, 'wait', '簽到處理中…', '請稍等，不要離開', []);
+    call('checkIn', [id, how]).then(function (r) {
+      if (!r.ok) throw new Error(r.error);
+      busy = false; p.time = r.time; showErr(''); render();
+      var sub = r.time + ' 已記錄' + (how === '刷臉' ? '（刷臉）' : '');
+      result(p, 'ok', r.already ? '今天 ' + r.time + ' 已經簽到過了' : '🎉 簽到成功', sub, ['undo', 'home2'], how === '刷臉' ? 7000 : 5000);
+      refreshViewsLater();
+    }).catch(function (e) {
+      busy = false;
+      retryFn = function () { checkIn(id, how); };
+      result(p, 'fail', '還沒有簽到成功', '請按「再試一次」，或告知工作人員（' + (e && e.message || '網路問題') + '）', ['retry', 'home2'], 20000);
+      load();
+    });
+  }
+
+  // 取消簽到：同樣等試算表確認後才顯示「已取消」
+  function undo() {
+    var p = find(lastId);
+    if (busy || !p) return;
+    if (!p.time) { goHome(); return; }
+    var byFace = lastHow === '刷臉';
+    busy = true;
+    result(p, 'wait', '取消處理中…', '請稍等', []);
+    call('undoCheckIn', [p.id]).then(function (r) {
+      if (!r.ok) throw new Error(r.error);
+      busy = false; p.time = ''; showErr(''); render();
+      if (byFace) blocked[p.id] = Date.now() + BLOCK_AFTER_UNDO;
+      result(p, 'ok', '已取消簽到', byFace ? '請回首頁，點自己的名字簽到' : '可以回首頁重新點選正確的名字', ['home2'], 5000);
+      refreshViewsLater();
+    }).catch(function (e) {
+      busy = false;
+      retryFn = undo;
+      result(p, 'fail', '還沒有取消成功', '請按「再試一次」，或告知工作人員（' + (e && e.message || '網路問題') + '）', ['retry', 'home2'], 20000);
+      load();
+    });
+  }
+
+  // QR 掃描器會像鍵盤一樣打出編號再按 Enter
+  var buf = '', bufTimer = null;
+  document.addEventListener('keydown', function (e) {
+    if (!QR_ENABLED || cur === 'setup' || cur === 'admin') return;
+    var m = /^(?:Digit|Numpad)(\d)$/.exec(e.code || ''), ch = m ? m[1] : (/^\d$/.test(e.key) ? e.key : '');
+    if (ch) { buf += ch; clearTimeout(bufTimer); bufTimer = setTimeout(function () { buf = ''; }, 1500); return; }
+    if (e.key === 'Enter' && buf) {
+      var id = buf; buf = '';
+      if (busy) return;
+      if (find(id)) checkIn(id, 'QR 卡'); else showErr('找不到這張卡（編號 ' + id + '），請改用點選姓名');
+    }
+  });
+
+  // 手會抖、按很久、手指滑一下都算按到；在名單上往上或往下滑超過約 1 公分就換頁。
+  var SLOP = 52;
+  var g0 = null, lastDown = 0, firing = false;
+  function btnFrom(el) { return el && el.closest ? el.closest('button') : null; }
+  function fire(b) {
+    if (!b || b.disabled) return;
+    firing = true;
+    try { b.click(); } finally { firing = false; }
+  }
+  function pageCount() { return Math.max(1, $('grid').children.length / 6); }
+  function goPage(p) {
+    p = Math.max(0, Math.min(pageCount() - 1, p));
+    $('grid').scrollTo({ top: p * pageH(), behavior: 'smooth' });
+  }
+  function dragShift(dy) { return dy > SLOP ? dy - SLOP : dy < -SLOP ? dy + SLOP : 0; }
+  document.addEventListener('pointerdown', function (e) {
+    lastDown = Date.now();
+    if (!e.isPrimary) { if (g0 && g0.drag) goPage(g0.page); g0 = null; return; }
+    var g = $('grid'), inGrid = !$('v-pick').hidden && !!(e.target.closest && e.target.closest('#grid'));
+    g0 = { x: e.clientX, y: e.clientY, btn: btnFrom(e.target), inGrid: inGrid,
+           top: g.scrollTop, page: Math.round(g.scrollTop / (pageH() || 1)), drag: false };
+  }, true);
+  document.addEventListener('pointermove', function (e) {
+    var s = g0;
+    if (!s || !e.isPrimary || !s.inGrid) return;
+    var dx = e.clientX - s.x, dy = e.clientY - s.y;
+    if (!s.drag && Math.abs(dy) > SLOP && Math.abs(dy) > Math.abs(dx)) s.drag = true;
+    if (s.drag) $('grid').scrollTop = s.top - dragShift(dy);
+  }, true);
+  document.addEventListener('pointercancel', function () { if (g0 && g0.drag) goPage(g0.page); g0 = null; }, true);
+  document.addEventListener('pointerup', function (e) {
+    var s = g0; g0 = null;
+    if (!s || !e.isPrimary) return;
+    var dx = e.clientX - s.x, dy = e.clientY - s.y;
+    if (s.drag) { goPage(s.page + (dy < -SLOP ? 1 : dy > SLOP ? -1 : 0)); return; }
+    if (Math.sqrt(dx * dx + dy * dy) <= SLOP) { fire(s.btn); return; }
+    if (btnFrom(document.elementFromPoint(e.clientX, e.clientY)) === s.btn) fire(s.btn);
+  }, true);
+  document.addEventListener('click', function (e) {
+    if (!firing && e.detail > 0 && Date.now() - lastDown < 5000) { e.stopPropagation(); e.preventDefault(); }
+  }, true);
+  document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+  // =====================================================================
+  // 刷臉
+  // =====================================================================
+  var stream = null, camStarting = false, camErr = '', modelsReady = false, modelsLoading = null, loopOn = false;
+  var G = [], hist = [], lastSeen = 0, blocked = {}, msgTimer = null, times = [], enr = null;
+
+  function enrolledIds() { return Object.keys(FACES).filter(function (id) { return FACES[id] && FACES[id].d && FACES[id].d.length; }); }
+  function hours() { return CFG.allDay ? FACE_HOURS_ALL : FACE_HOURS; }
+  function inHours() { var t = hhmm(), h = hours(); return t >= h[0] && t < h[1]; }
+  function faceActive() { return CFG.faceOn && inHours() && enrolledIds().length > 0 && !!window.faceapi; }
+  function rebuildGallery() {
+    G = [];
+    var known = {}; people.forEach(function (p) { known[p.id] = 1; });
+    enrolledIds().forEach(function (id) {
+      if (people.length && !known[id]) return;   // 已經不在名單上的人不比對
+      FACES[id].d.forEach(function (d) { G.push({ id: id, d: d }); });
+    });
+  }
+  function saveFaces() { if (!lsSet(K_FACES, FACES)) adminMsg('⚠ 這台 iPad 存不下資料（可能開了私密瀏覽）', 'warn'); }
+  function dist(a, b) { var s = 0; for (var i = 0; i < 128; i++) { var x = a[i] - b[i]; s += x * x; } return Math.sqrt(s); }
+  function match(desc) {
+    var best = {};
+    for (var i = 0; i < G.length; i++) {
+      var g = G[i], d = dist(desc, g.d);
+      if (!best[g.id] || d < best[g.id].d) best[g.id] = { id: g.id, d: d };
+    }
+    var arr = Object.keys(best).map(function (k) { return best[k]; }).sort(function (a, b) { return a.d - b.d; });
+    if (!arr.length) return null;
+    var a = arr[0], b = arr[1] || { d: 9 };
+    return { a: a, m: b.d - a.d, pass: a.d <= TH && b.d - a.d >= MG };
+  }
+
+  function camMsg(t, ok, holdMs) {
+    if (msgTimer && !holdMs) return;           // 「已簽到」這類訊息先顯示完
+    clearTimeout(msgTimer); msgTimer = null;
+    $('camMsg').textContent = t; $('camMsg').className = ok ? 'ok' : '';
+    if (holdMs) msgTimer = setTimeout(function () { msgTimer = null; $('camMsg').textContent = '📷 看著鏡頭也能簽到'; $('camMsg').className = ''; }, holdMs);
+  }
+
+  // 什麼時候要開鏡頭：首頁且刷臉開著（時段內、有人登錄），或在工作人員設定頁
+  function camWanted() {
+    var want = (cur === 'admin') || (faceActive() && ['home', 'pick', 'done', 'board'].indexOf(cur) >= 0);
+    var big = faceActive() && configured();
+    $('cam').hidden = !big; $('v-home').classList.toggle('cammode', big);
+    if (want) startCam(); else if (stream) stopCam();
+  }
+  async function startCam() {
+    if (stream || camStarting) return;
+    if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { camErr = '這個瀏覽器不能開鏡頭'; camMsg(camErr, false, 0); return; }
+    camStarting = true;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
+      camErr = '';
+      ['v', 'v2'].forEach(function (id) { var v = $(id); v.srcObject = stream; var p = v.play(); if (p && p.catch) p.catch(function () {}); });
+      camMsg('📷 看著鏡頭也能簽到');
+    } catch (e) {
+      camErr = e && e.name === 'NotAllowedError' ? '鏡頭沒有開啟：請到網址列左邊「網站設定」把相機改成「允許」' : '鏡頭打不開（' + (e && e.name || e) + '）';
+      camMsg(camErr); stream = null;
+    } finally { camStarting = false; }
+    if (stream) { ensureModels(); if (!loopOn) loop(); }
+    if (cur === 'admin') renderAdminStat();
+  }
+  function stopCam() {
+    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+    stream = null; ['v', 'v2'].forEach(function (id) { $(id).srcObject = null; });
+    [$('ov'), $('ov2')].forEach(function (c) { c.getContext('2d').clearRect(0, 0, c.width, c.height); });
+    $('camv').classList.remove('seen');
+  }
+  function ensureModels() {
+    if (modelsReady || modelsLoading || !window.faceapi) return modelsLoading;
+    var base = new URL('.', location.href).href.replace(/\/$/, '');
+    modelsLoading = Promise.all([
+      faceapi.nets.ssdMobilenetv1.loadFromUri(base),
+      faceapi.nets.faceLandmark68Net.loadFromUri(base),
+      faceapi.nets.faceRecognitionNet.loadFromUri(base)
+    ]).then(function () { modelsReady = true; if (cur === 'admin') renderAdminStat(); })
+      .catch(function (e) { modelsLoading = null; camMsg('辨識模型載入失敗'); adminMsg('辨識模型載入失敗：' + (e && e.message || e), 'warn'); });
+    return modelsLoading;
+  }
+
+  async function loop() {
+    loopOn = true;
+    var opts = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.5 });
+    while (stream) {
+      var admin = cur === 'admin', home = cur === 'home' && !busy && faceActive();
+      if (!modelsReady || !(admin || home)) { await sleep(300); continue; }
+      var v = $(admin ? 'v2' : 'v'), ov = $(admin ? 'ov2' : 'ov');
+      if (!v.videoWidth) { await sleep(200); continue; }
+      var t0 = performance.now(), f = null;
+      try { f = await faceapi.detectSingleFace(v, opts).withFaceLandmarks().withFaceDescriptor(); }
+      catch (e) { await sleep(1000); continue; }
+      if (!stream) break;
+      times.push(performance.now() - t0); if (times.length > 20) times.shift();
+      if (f && f.detection.score < MIN_SCORE) f = null;
+      var size = f ? f.detection.box.width / v.videoWidth : 0;
+      drawBox(ov, v, f, size);
+      if (cur === 'admin' && admin) enrFrame(f, size);
+      else if (cur === 'home' && home) recFrame(f, size);
+      await sleep(f ? 60 : 250);
+    }
+    loopOn = false;
+  }
+  function drawBox(ov, v, f, size) {
+    ov.width = v.videoWidth; ov.height = v.videoHeight;
+    var g = ov.getContext('2d'); g.clearRect(0, 0, ov.width, ov.height);
+    if (ov.id === 'ov') $('camv').classList.toggle('seen', !!f && size >= MIN_FACE);
+    if (!f) return;
+    var b = f.detection.box; g.lineWidth = Math.max(4, ov.width / 160);
+    g.strokeStyle = size < MIN_FACE ? '#f2a20a' : '#2f9e5f'; g.strokeRect(b.x, b.y, b.width, b.height);
+  }
+
+  function recFrame(f, size) {
+    var now = Date.now();
+    if (!f) { if (now - lastSeen > 1500) hist = []; return; }
+    lastSeen = now;
+    if (size < MIN_FACE) { camMsg('請靠近一點'); return; }
+    var r = match(Array.from(f.descriptor));
+    if (!r) return;
+    var key = r.pass ? r.a.id : '-';
+    hist.push(key); if (hist.length > WIN) hist.shift();
+    var cnt = hist.filter(function (k) { return k === key; }).length;
+    if (!(r.pass && cnt >= NEED)) return;
+    hist = [];
+    var p = find(r.a.id);
+    if (!p) return;
+    if (blocked[p.id] && now < blocked[p.id]) { camMsg('請點自己的名字簽到', false, 4000); return; }
+    if (p.time) { camMsg('✓ ' + p.name + ' 今天 ' + p.time + ' 已經簽到了', true, 4000); return; }
+    checkIn(p.id, '刷臉');
+  }
+
+  // ===== 工作人員設定：在首頁「民生日照中心」那行字上按住 3 秒 =====
+  var pressT = null;
+  $('title').addEventListener('pointerdown', function () { clearTimeout(pressT); pressT = setTimeout(openAdmin, 3000); });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (ev) { $('title').addEventListener(ev, function () { clearTimeout(pressT); }); });
+  var aFilter = '全部', aSel = null;
+  function openAdmin() { if (busy) return; clearTimeout(timer); enr = null; aSel = null; show('admin'); renderAdmin(); adminMsg('右邊選一位學員按「登錄」，請他正對鏡頭、拿下口罩。'); }
+  function adminMsg(t, cls) { var el = $('aMsg'); el.textContent = t; el.className = 'amsg' + (cls ? ' ' + cls : ''); }
+  function renderAdminStat() {
+    var ids = enrolledIds(), inRoster = people.filter(function (p) { return FACES[p.id] && FACES[p.id].d.length; }).length;
+    var avg = times.length ? Math.round(times.reduce(function (a, b) { return a + b; }, 0) / times.length) : 0;
+    $('faceTog').textContent = CFG.faceOn ? '開' : '關'; $('faceTog').classList.toggle('on', !!CFG.faceOn);
+    $('hourTog').textContent = CFG.allDay ? '全天' : '只有上午'; $('hourTog').classList.toggle('on', true);
+    $('aStat').textContent = [
+      '已登錄 ' + inRoster + ' / ' + people.length + ' 位學員' + (ids.length > inRoster ? '（另有 ' + (ids.length - inRoster) + ' 位已不在名單上）' : ''),
+      '刷臉時段 ' + hours()[0] + '–' + hours()[1] + '（現在' + (inHours() ? '在' : '不在') + '時段內）',
+      '鏡頭：' + (stream ? '已開啟' : camErr || '未開啟') + '；辨識程式：' + (modelsReady ? '已載入' : '載入中…') + (avg ? '；每次約 ' + avg + ' 毫秒' : ''),
+      '標準：距離 ≤ ' + TH + '、差距 ≥ ' + MG + '、5 次中 ' + NEED + ' 次'
+    ].join('\n');
+    var t = testImportable();
+    $('import').hidden = !t.match.length;
+    $('import').textContent = '匯入測試頁的登錄資料（' + t.match.length + ' 位）';
+  }
+  function renderAdmin() {
+    renderAdminStat();
+    $('achips').innerHTML = '';
+    ['全部'].concat(classes).forEach(function (c) {
+      var b = document.createElement('button'); b.className = 'chip' + (c === aFilter ? ' on' : ''); b.textContent = c;
+      b.onclick = function () { aFilter = c; renderAdmin(); }; $('achips').appendChild(b);
+    });
+    var box = $('alist'), keep = box.scrollTop; box.innerHTML = '';
+    people.filter(function (p) { return aFilter === '全部' || p.cls === aFilter; }).forEach(function (p) {
+      var n = FACES[p.id] ? FACES[p.id].d.length : 0;
+      var row = document.createElement('div'); row.className = 'ap' + (aSel === p.id ? ' cur' : '');
+      var nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = p.name;
+      var st = document.createElement('span'); st.className = 'st' + (n ? ' y' : ''); st.textContent = n ? '✓ 已登錄 ' + n + ' 筆' : '未登錄';
+      var go = document.createElement('button'); go.className = 'ghost sm'; go.textContent = n ? '再登錄' : '登錄';
+      go.onclick = function () { enrStart(p); };
+      row.appendChild(avatar(p)); row.appendChild(nm); row.appendChild(st); row.appendChild(go);
+      if (n) {
+        var del = document.createElement('button'); del.className = 'ghost sm danger'; del.textContent = '刪除';
+        del.onclick = function () { twoStep(del, '刪除', function () { delete FACES[p.id]; saveFaces(); rebuildGallery(); renderAdmin(); camWanted(); adminMsg('已刪除 ' + p.name + ' 的臉部資料', 'ok'); }); };
+        row.appendChild(del);
+      }
+      box.appendChild(row);
+    });
+    box.scrollTop = keep;
+  }
+  function twoStep(btn, label, fn) {
+    if (!btn.classList.contains('arm')) {
+      btn.classList.add('arm'); btn.textContent = '再按一次確認';
+      setTimeout(function () { btn.classList.remove('arm'); btn.textContent = label; }, 3000);
+      return;
+    }
+    btn.classList.remove('arm'); btn.textContent = label; fn();
+  }
+  function frontal(f) {
+    var p = f.landmarks.positions, le = p[36], re = p[45], nose = p[30];
+    var mid = (le.x + re.x) / 2, w = Math.abs(re.x - le.x);
+    return w > 0 && Math.abs(nose.x - mid) / w < 0.18;
+  }
+  function enrStart(p) {
+    if (!stream) { adminMsg('鏡頭還沒開啟：' + (camErr || '請稍等幾秒再按'), 'warn'); startCam(); return; }
+    if (!modelsReady) { adminMsg('辨識程式還在載入，請稍等幾秒再按', 'warn'); return; }
+    enr = { id: p.id, name: p.name, got: [], last: 0, start: Date.now() };
+    aSel = p.id; renderAdmin();
+    adminMsg('請 ' + p.name + ' 正對 iPad、看著螢幕…（0/5）');
+  }
+  function enrFrame(f, size) {
+    if (!enr) return;
+    var now = Date.now(), avg = times.length ? times.reduce(function (a, b) { return a + b; }, 0) / times.length : 0;
+    if (now - enr.start > Math.max(25000, 12 * avg)) { finishEnr(); return; }
+    if (!f) { adminMsg('沒有看到臉，請 ' + enr.name + ' 站到 iPad 前面（' + enr.got.length + '/5）'); return; }
+    if (size < MIN_FACE * 1.3) { adminMsg('請靠近一點（' + enr.got.length + '/5）'); return; }
+    if (f.detection.score < 0.8 || !frontal(f)) { adminMsg('請看著螢幕、頭擺正（' + enr.got.length + '/5）'); return; }
+    if (now - enr.last < 600) return;
+    enr.got.push(Array.from(f.descriptor).map(function (x) { return Math.round(x * 10000) / 10000; }));
+    enr.last = now;
+    adminMsg('拍到 ' + enr.got.length + ' / 5，請 ' + enr.name + ' 繼續看著螢幕', 'ok');
+    if (enr.got.length >= 5) finishEnr();
+  }
+  function finishEnr() {
+    var e = enr; enr = null;
+    if (!e || e.got.length < 3) { adminMsg('時間到，只拍到 ' + (e ? e.got.length : 0) + ' 次，沒有存。請再按一次「登錄」。', 'warn'); return; }
+    // 先檢查：這張臉是不是跟別人很像（可能選錯人）
+    var near = null;
+    Object.keys(FACES).forEach(function (id) {
+      if (id === e.id) return;
+      FACES[id].d.forEach(function (d) { e.got.forEach(function (x) { var v = dist(x, d); if (!near || v < near.d) near = { id: id, d: v }; }); });
+    });
+    var old = FACES[e.id] ? FACES[e.id].d : [];
+    FACES[e.id] = { n: e.name, d: old.concat(e.got).slice(-MAX_PER_PERSON) };
+    saveFaces(); rebuildGallery(); renderAdmin(); camWanted();
+    if (near && near.d < TH) {
+      var who = find(near.id); adminMsg('⚠ 已存，但這張臉和「' + (who ? who.name : near.id) + '」很像（' + near.d.toFixed(2) + '）。請確認沒有選錯人；選錯了就按「刪除」重來。', 'warn');
+    } else adminMsg('✔ ' + e.name + ' 登錄完成（共 ' + FACES[e.id].d.length + ' 筆）', 'ok');
+  }
+  // 測試頁（facetest）登錄過的人：姓名和名單完全相同才匯入
+  function testImportable() {
+    var t = lsGet(K_TEST, null), match = [], skip = [];
+    if (!t || !t.faces) return { match: match, skip: skip };
+    Object.keys(t.faces).forEach(function (name) {
+      var p = people.filter(function (x) { return x.name === name; })[0];
+      if (p && !(FACES[p.id] && FACES[p.id].imported)) match.push({ p: p, d: t.faces[name] }); else if (!p) skip.push(name);
+    });
+    return { match: match, skip: skip };
+  }
+  $('import').onclick = function () {
+    var t = testImportable();
+    t.match.forEach(function (m) {
+      var old = FACES[m.p.id] ? FACES[m.p.id].d : [];
+      FACES[m.p.id] = { n: m.p.name, d: old.concat(m.d).slice(-MAX_PER_PERSON), imported: 1 };
+    });
+    saveFaces(); rebuildGallery(); renderAdmin(); camWanted();
+    adminMsg('✔ 已匯入：' + t.match.map(function (m) { return m.p.name; }).join('、') + (t.skip.length ? '。不在名單上、沒有匯入：' + t.skip.join('、') : ''), 'ok');
+  };
+  $('faceTog').onclick = function () { CFG.faceOn = !CFG.faceOn; saveCfg(); renderAdminStat(); camWanted(); };
+  $('hourTog').onclick = function () { CFG.allDay = !CFG.allDay; saveCfg(); renderAdminStat(); camWanted(); };
+  $('wipe').onclick = function () {
+    var b = $('wipe');
+    twoStep(b, '全部清除臉部資料', function () { FACES = {}; try { localStorage.removeItem(K_FACES); } catch (e) {} rebuildGallery(); renderAdmin(); camWanted(); adminMsg('已清除這台 iPad 上所有臉部資料', 'ok'); });
+  };
+  $('unset').onclick = function () {
+    var b = $('unset');
+    twoStep(b, '清除這台 iPad 的連線設定', function () { CFG = { faceOn: CFG.faceOn }; saveCfg(); try { localStorage.removeItem(K_PHOTOS); } catch (e) {} PHOTOS = {}; PH = { ver: '', photos: {} }; people = []; show('setup'); });
+  };
+  $('ahome').onclick = function () { enr = null; goHome(); };
+
+  // ===== 第一次設定（貼上連結）=====
+  $('setupSave').onclick = function () {
+    var s = parseSetup($('setupLink').value.trim());
+    if (!s) { $('setupMsg').textContent = '連結不對，請貼上信裡完整的設定連結'; return; }
+    CFG.url = s.url; CFG.key = s.key; saveCfg(); $('setupLink').value = '';
+    start();
+  };
+
+  // ===== 開始 =====
+  $('go').onclick = function () { render(); show('pick'); $('grid').scrollTop = 0; pager(); };
+  $('prev').onclick = function () { turn(-1); }; $('next').onclick = function () { turn(1); };
+  $('grid').addEventListener('scroll', pager);
+  window.addEventListener('resize', pager);
+  $('back').onclick = goHome; $('home2').onclick = goHome; $('bhome').onclick = goHome; $('undo').onclick = undo;
+  $('retry').onclick = function () { if (retryFn) retryFn(); };
+  document.addEventListener('visibilitychange', function () { if (document.hidden) stopCam(); else { load(); camWanted(); } });
+
+  function start() {
+    if (!configured()) { show('setup'); return; }
+    show('home'); load(); loadPhotos();
+  }
+  start();
+  setInterval(load, 60000);
+  setInterval(function () { setClock(); camWanted(); if (cur === 'admin') renderAdminStat(); }, 10000);
+  setInterval(loadPhotos, 6 * 3600000);
+})();

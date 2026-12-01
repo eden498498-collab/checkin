@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://script.google.com https://script.googleusercontent.com; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>民生日照簽到</title>
+<style>
+:root { --bg:#fff3e0; --surface:#fff; --ink:#3b2208; --muted:#8a5a2b; --orange:#f26a0a; --orange-d:#c24e00; --soft:#ffd9b0;
+  --ok:#2f9e5f; --ok-d:#1f7a46; --bad:#c62828; }
+* { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html, body { height:100%; margin:0; }
+html { -webkit-text-size-adjust:100%; text-size-adjust:100%; }
+body { background:var(--bg); color:var(--ink); font-family:"PingFang TC","Noto Sans TC","Microsoft JhengHei",system-ui,sans-serif;
+  font-size:1.125rem; line-height:1.5; -webkit-user-select:none; user-select:none; touch-action:manipulation; -webkit-touch-callout:none; display:flex; flex-direction:column; }
+[hidden] { display:none !important; }
+button { font:inherit; color:inherit; border:0; cursor:pointer; touch-action:none; }   /* 按鈕上的手指移動由程式判斷，不交給瀏覽器捲動 */
+img { pointer-events:none; -webkit-touch-callout:none; -webkit-user-drag:none; }   /* 長按照片不會跳出「分享／儲存」選單 */
+
+/* 上方：中心名稱 + 大日期時間（文字，不是按鈕） */
+.bar { display:flex; justify-content:space-between; align-items:center; gap:16px; padding:10px 28px; background:var(--soft); border-bottom:4px solid var(--orange); }
+.bar .name { font-size:1.8rem; font-weight:900; }
+.bar .when { display:flex; align-items:baseline; gap:20px; font-variant-numeric:tabular-nums; }
+#date2 { font-size:1.8rem; font-weight:800; }
+#time2 { font-size:2.8rem; font-weight:900; line-height:1; }
+/* 首頁：中心名稱 → 日期時間 → 簽到按鈕 */
+.title { font-size:2.8rem; font-weight:900; line-height:1.2; }
+.clock { display:flex; flex-direction:column; align-items:center; font-variant-numeric:tabular-nums; line-height:1.1; }
+#date { font-size:3rem; font-weight:800; }
+#time { font-size:6.6rem; font-weight:900; line-height:1; }
+.err { background:var(--bad); color:#fff; padding:12px 28px; font-weight:700; font-size:1.2rem; }
+.view { flex:1; min-height:0; display:flex; flex-direction:column; gap:16px; padding:22px 28px; position:relative; }
+.center { align-items:center; justify-content:center; text-align:center; }
+
+/* 所有可以按的東西：橘色、有立體陰影 */
+.big, .ghost, .chip, .person { box-shadow:0 6px 0 var(--orange-d); transition:transform .05s; }
+.big:active, .ghost:active, .chip:active, .person:active { transform:translateY(4px); box-shadow:0 2px 0 var(--orange-d); }
+.big { background:var(--orange); color:#fff; font-size:4.8rem; font-weight:900; letter-spacing:.08em; padding:.5em 1.2em; border-radius:40px; box-shadow:0 10px 0 var(--orange-d); }
+.ghost { background:#fff; color:var(--orange-d); border:3px solid var(--orange); padding:12px 28px; border-radius:18px; font-weight:800; font-size:1.5rem; }
+.chips { display:flex; gap:12px; flex-wrap:wrap; }
+.chip { background:#fff; color:var(--orange-d); border:3px solid var(--orange); padding:10px 34px; border-radius:99px; font-weight:800; font-size:1.6rem; }
+.chip.on { background:var(--orange); color:#fff; }
+
+/* 說明文字：深咖啡色、平面 */
+.hint { color:var(--muted); font-size:1.4rem; font-weight:700; margin:0; }
+h2 { margin:0; font-size:2.2rem; font-weight:900; }
+.row { display:flex; gap:14px; align-items:center; justify-content:space-between; flex-wrap:wrap; }
+.counts { display:flex; gap:18px; font-variant-numeric:tabular-nums; }
+.counts button { background:#fff; border:3px solid var(--orange); border-radius:22px; padding:4px 28px; display:flex; align-items:baseline; gap:14px; box-shadow:0 6px 0 var(--orange-d); }
+.counts button:active { transform:translateY(4px); box-shadow:0 2px 0 var(--orange-d); }
+.counts b { font-size:4.2rem; font-weight:900; line-height:1.15; }
+.counts span { font-weight:900; font-size:2.4rem; color:var(--orange-d); }
+.counts i { font-style:normal; font-weight:900; font-size:1.8rem; }
+.cap { font-size:1.5rem; font-weight:800; color:var(--muted); margin:0 0 -8px; }
+
+/* 可愛裝飾 */
+.deco { position:absolute; font-size:4rem; pointer-events:none; }
+.deco.s1 { top:18px; left:40px; font-size:5rem; } .deco.s2 { top:40px; right:60px; } .deco.s3 { top:210px; left:110px; font-size:2.6rem; }
+.deco.s4 { bottom:8px; left:28px; font-size:2.6rem; } .deco.s5 { bottom:8px; right:28px; font-size:2.6rem; } .deco.s6 { top:230px; right:120px; font-size:2.6rem; }
+@media (prefers-reduced-motion:no-preference) {
+  .deco.s2, .deco.s3, .deco.s6 { animation:drift 6s ease-in-out infinite alternate; } .deco.s6 { animation-duration:8s; }
+  .deco.s1 { animation:spin 30s linear infinite; }
+  .pop { animation:pop .35s ease-out; }
+}
+@keyframes drift { from { transform:translateX(-14px); } to { transform:translateX(14px); } }
+@keyframes spin { to { transform:rotate(360deg); } }
+@keyframes pop { from { transform:scale(.5); } to { transform:scale(1); } }
+
+/* 名字按鈕 */
+.pager { display:flex; align-items:center; gap:10px; }
+#v-pick .ghost { padding:12px 18px; }
+#v-pick .chip { padding:10px 24px; }
+#v-pick .row { flex-wrap:nowrap; }
+#v-done { gap:10px; }
+.filler { visibility:hidden; }
+/* 班級看板（首頁按班級人數開啟，只能看） */
+.bscroll { flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; display:flex; flex-direction:column; gap:10px; }
+.lab { margin:0; font-size:1.7rem; font-weight:900; }
+.bl { display:grid; grid-template-columns:repeat(auto-fill,minmax(170px,1fr)); gap:12px; }
+.bp { background:#fff; border-radius:18px; padding:10px 6px; display:flex; flex-direction:column; align-items:center; gap:2px; text-align:center; }
+.bp .av { width:110px; height:110px; }
+.bp b { font-size:1.7rem; font-weight:900; line-height:1.2; }
+.bp small { font-size:1.2rem; font-weight:800; font-variant-numeric:tabular-nums; }
+.bp.y { background:#e3f4ea; color:var(--ok-d); }
+.bp.n { color:var(--muted); } .bp.n .av { opacity:.55; }
+.none { font-size:1.4rem; font-weight:700; color:var(--muted); margin:0; }
+#pg { font-size:1.6rem; font-weight:900; min-width:70px; text-align:center; font-variant-numeric:tabular-nums; }
+.ghost:disabled { opacity:.35; box-shadow:none; }
+.grid { --rows:2; touch-action:none; /* 名單的上下滑動由程式處理：一次換一頁 */ flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; display:grid; align-content:start;
+  grid-template-columns:repeat(3,1fr); grid-auto-rows:calc((100% - 14px * var(--rows)) / var(--rows)); gap:14px; padding:0 2px 14px; }
+@media (orientation:portrait) { .grid { --rows:3; grid-template-columns:repeat(2,1fr); } }
+.person { background:#fff; border:3px solid var(--orange); border-radius:24px; padding:10px 6px 6px; position:relative; min-height:0;
+  display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; }
+.av { width:120px; height:120px; border-radius:50%; background:var(--soft); display:grid; place-items:center; font-size:3.2rem; font-weight:800; color:var(--orange-d); overflow:hidden; flex:none; }
+.av img { width:100%; height:100%; object-fit:cover; display:block; }
+.person .av { height:calc(100% - 62px); width:auto; aspect-ratio:1 / 1; font-size:6rem; }
+.person .nm { font-size:2.5rem; font-weight:900; line-height:1.2; }
+.person .st { position:absolute; top:10px; right:10px; background:#fff; color:var(--ok-d); border-radius:99px; padding:2px 14px; font-size:1.6rem; font-weight:900; font-variant-numeric:tabular-nums; }
+.person.in { background:var(--ok); border-color:var(--ok-d); color:#fff; box-shadow:none; transform:translateY(4px); }
+
+/* 結果頁：處理中（橘）→ 成功（綠）或 失敗（紅） */
+.av.lg { width:330px; height:330px; font-size:8rem; border:10px solid var(--orange); }
+.check { width:96px; height:96px; margin:-112px 0 0 250px; position:relative; border-radius:50%; background:var(--orange); color:#fff; display:grid; place-items:center; font-size:3.6rem; font-weight:900; border:5px solid #fff; }
+.who { font-size:3.8rem; font-weight:900; margin:0; line-height:1.15; }
+.msg { font-size:2.2rem; font-weight:800; margin:0; color:var(--orange-d); }
+.sub { font-size:1.4rem; font-weight:700; margin:0; color:var(--muted); }
+#v-done[data-state="ok"] .av.lg { border-color:var(--ok); } #v-done[data-state="ok"] .check { background:var(--ok); } #v-done[data-state="ok"] .msg { color:var(--ok-d); }
+#v-done[data-state="fail"] .av.lg { border-color:var(--bad); } #v-done[data-state="fail"] .check { background:var(--bad); } #v-done[data-state="fail"] .msg { color:var(--bad); }
+#v-done[data-state="wait"] .check { animation:blink 1s ease-in-out infinite alternate; }
+@keyframes blink { from { opacity:.35; } to { opacity:1; } }
+
+/* 手機（窄螢幕，或橫放時很矮的螢幕）：字和按鈕縮小，一行放不下就換行。iPad 不受影響 */
+@media (max-width:760px), (max-height:560px) {
+  .bar { flex-wrap:wrap; gap:4px 12px; padding:8px 14px; border-bottom-width:3px; }
+  .bar .name { font-size:1.2rem; }
+  .bar .when { gap:10px; }
+  #date2 { font-size:1.05rem; }
+  #time2 { font-size:1.7rem; }
+  .err { font-size:1rem; padding:10px 14px; }
+  .view { padding:14px; gap:12px; overflow-y:auto; }
+  .title { font-size:1.6rem; }
+  #date { font-size:1.6rem; }
+  #time { font-size:4rem; }
+  .big { font-size:2.4rem; letter-spacing:.06em; padding:.45em 1em; border-radius:28px; box-shadow:0 8px 0 var(--orange-d); }
+  .cap { font-size:1.05rem; margin:0; }
+  .counts { flex-wrap:wrap; justify-content:center; gap:10px; }
+  .counts button { padding:2px 14px; gap:6px; border-radius:16px; }
+  .counts span { font-size:1.35rem; }
+  .counts b { font-size:2.4rem; }
+  .counts i { font-size:1.1rem; }
+  .deco { font-size:2.4rem; }
+  .deco.s1 { top:6px; left:8px; font-size:2.8rem; } .deco.s2 { top:10px; right:10px; font-size:2.2rem; }
+  .deco.s3, .deco.s6 { display:none; }
+  .deco.s4, .deco.s5 { bottom:4px; font-size:1.6rem; } .deco.s4 { left:8px; } .deco.s5 { right:8px; }
+  h2 { font-size:1.5rem; }
+  .ghost { font-size:1.1rem; padding:8px 14px; border-radius:14px; }
+  #v-pick .row { flex-wrap:wrap; gap:8px; }
+  #v-pick .ghost { padding:8px 12px; }
+  #v-pick .chip { padding:6px 14px; }
+  .chips { gap:8px; }
+  .chip { font-size:1.15rem; }
+  #pg { font-size:1.15rem; min-width:48px; }
+  .grid { gap:10px; padding-bottom:10px; }
+  .person { border-radius:18px; padding:6px 4px 4px; }
+  .person .av { height:calc(100% - 38px); font-size:3rem; }
+  .person .nm { font-size:1.45rem; }
+  .person .st { top:6px; right:6px; padding:1px 8px; font-size:1rem; }
+  .lab { font-size:1.3rem; }
+  .bl { grid-template-columns:repeat(auto-fill,minmax(110px,1fr)); gap:8px; }
+  .bp .av { width:76px; height:76px; font-size:2rem; }
+  .bp b { font-size:1.25rem; }
+  .bp small { font-size:1rem; }
+  #v-done { gap:8px; }
+  .av.lg { --lg:min(240px, 58vw, 40vh); width:var(--lg); height:var(--lg); font-size:5rem; border-width:8px; }
+  .check { width:64px; height:64px; font-size:2.4rem; border-width:4px; margin:-74px 0 0 calc(min(240px, 58vw, 40vh) * .72); }
+  .who { font-size:2.4rem; }
+  .msg { font-size:1.5rem; }
+  .sub { font-size:1.05rem; }
+}
+/* 很窄的手機：換頁按鈕再小一點，讓「上一頁／下一頁／首頁」排在同一行 */
+@media (max-width:380px) {
+  #v-pick .ghost { font-size:1rem; padding:6px 9px; }
+  #pg { min-width:40px; }
+  #v-pick .row { gap:6px; }
+}
+
+/* ===== 刷臉：鏡頭開著時，首頁換成「大鏡頭」版面 =====
+   左：中心名稱、日期時間　中：大鏡頭（約佔畫面高度 2/3）　右：各班已簽到人數　下：點我簽到 */
+.camv { position:relative; width:100%; aspect-ratio:4 / 3; border-radius:22px; overflow:hidden; background:#2b1d10; border:5px solid var(--orange); }
+.camv.seen { border-color:var(--ok); }
+.camv video, .camv canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; transform:scaleX(-1); }
+#v-home.cammode {
+  --camw: min(88vh, calc(100vw - 560px));
+  display:grid; justify-content:center; align-content:center; column-gap:28px; row-gap:14px;
+  grid-template-columns: minmax(0,1fr) var(--camw) minmax(0,1fr);
+  grid-template-rows: auto auto auto auto;
+  grid-template-areas: "title cam cap" "clock cam counts" ". cam counts" ". go .";
+}
+#v-home.cammode .title { grid-area:title; font-size:1.6rem; align-self:end; white-space:nowrap; }
+#v-home.cammode .clock { grid-area:clock; align-self:start; }
+#v-home.cammode #date { font-size:1.5rem; white-space:nowrap; }
+#v-home.cammode #time { font-size:4.8rem; }
+#v-home.cammode .cam { grid-area:cam; position:relative; width:var(--camw); }
+#v-home.cammode .camv { border-width:7px; border-radius:30px; }
+#camMsg { position:absolute; left:16px; right:16px; bottom:16px; margin:0; padding:8px 16px; border-radius:18px;
+  background:rgba(43,29,16,.62); color:#fff; font-size:2rem; font-weight:900; text-align:center; line-height:1.3; pointer-events:none; }
+#camMsg.ok { background:rgba(31,122,74,.88); }
+#v-home.cammode .cap { grid-area:cap; align-self:end; margin:0; font-size:1.1rem; }
+#v-home.cammode .counts { grid-area:counts; flex-direction:column; align-self:start; gap:16px; }
+#v-home.cammode .counts button { justify-content:center; padding:4px 16px; gap:10px; }
+#v-home.cammode .counts span { font-size:1.8rem; }
+#v-home.cammode .counts b { font-size:3.2rem; }
+#v-home.cammode .counts i { font-size:1.4rem; }
+#v-home.cammode #go { grid-area:go; justify-self:center; font-size:2.4rem; letter-spacing:.06em; padding:.35em 1.6em; border-radius:26px; box-shadow:0 7px 0 var(--orange-d); }
+#v-home.cammode .deco { display:none; }
+/* 直放 iPad：由上往下排 */
+@media (orientation:portrait) {
+  #v-home.cammode { --camw: min(92vw, 60vh * 4 / 3); grid-template-columns: var(--camw);
+    grid-template-rows: auto auto auto auto auto auto; grid-template-areas: "title" "clock" "cam" "cap" "counts" "go"; justify-items:center; }
+  #v-home.cammode .clock { flex-direction:row; gap:18px; align-items:baseline; }
+  #v-home.cammode #time { font-size:3.2rem; }
+  #v-home.cammode .counts { flex-direction:row; }
+}
+/* 很小的螢幕（手機）：鏡頭縮小 */
+@media (max-width:760px), (max-height:560px) {
+  #v-home.cammode { column-gap:12px; row-gap:8px; padding:10px 12px; }
+  #v-home.cammode .title { font-size:1.2rem; } #v-home.cammode #date { font-size:1rem; } #v-home.cammode #time { font-size:2.4rem; }
+  #v-home.cammode .counts button { padding:2px 8px; } #v-home.cammode .counts span { font-size:1.1rem; } #v-home.cammode .counts b { font-size:1.8rem; } #v-home.cammode .counts i { font-size:.9rem; }
+  #v-home.cammode #go { font-size:1.4rem; }
+  #camMsg { font-size:1rem; left:8px; right:8px; bottom:8px; padding:4px 8px; }
+}
+
+/* ===== 第一次設定 ===== */
+#v-setup .box { background:#fff; border-radius:24px; padding:24px 28px; max-width:760px; display:flex; flex-direction:column; gap:14px; text-align:left; }
+#v-setup h2 { font-size:2rem; }
+#v-setup p { margin:0; font-size:1.25rem; font-weight:700; }
+input.txt { font:inherit; font-size:1.1rem; padding:12px 14px; border-radius:14px; border:3px solid var(--soft); width:100%; -webkit-user-select:text; user-select:text; }
+
+/* ===== 工作人員設定（在首頁「民生日照中心」那行字上按住 3 秒）===== */
+#v-admin { gap:12px; }
+.adm { flex:1; min-height:0; display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.15fr); gap:20px; }
+.acol { min-height:0; display:flex; flex-direction:column; gap:10px; }
+.camv.big { border-radius:24px; }
+.amsg { margin:0; font-size:1.35rem; font-weight:900; min-height:2.8em; line-height:1.35; }
+.amsg.warn { color:var(--bad); }
+.amsg.ok { color:var(--ok-d); }
+.abox { background:#fff; border-radius:18px; padding:12px 16px; display:flex; flex-direction:column; gap:8px; }
+.arow { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+.arow b { font-size:1.3rem; }
+.asmall { margin:0; color:var(--muted); font-size:1rem; font-weight:700; white-space:pre-line; }
+.sm { font-size:1.05rem !important; padding:8px 14px !important; border-radius:14px !important; box-shadow:0 4px 0 var(--orange-d) !important; }
+.danger { color:var(--bad) !important; border-color:#e9a0a0 !important; box-shadow:0 4px 0 #b84a4a !important; }
+.danger.arm { background:var(--bad) !important; color:#fff !important; }
+.tog { background:#ddd; color:#555; border-radius:99px; padding:6px 22px; font-weight:900; font-size:1.1rem; }
+.tog.on { background:var(--ok); color:#fff; }
+#achips .chip { font-size:1.1rem; padding:6px 16px; box-shadow:0 4px 0 var(--orange-d); }
+.alist { flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; display:flex; flex-direction:column; gap:8px; padding-bottom:10px; }
+.ap { background:#fff; border-radius:16px; padding:8px 12px; display:flex; align-items:center; gap:12px; }
+.ap .av { width:56px; height:56px; font-size:1.6rem; }
+.ap .nm { font-size:1.4rem; font-weight:900; min-width:4.5em; }
+.ap .st { color:var(--muted); font-weight:800; font-size:1rem; margin-right:auto; }
+.ap .st.y { color:var(--ok-d); }
+.ap.cur { outline:4px solid var(--orange); }
+@media (max-width:900px) { .adm { grid-template-columns:1fr; } .adm .alist { max-height:50vh; } }
+</style>
+</head>
+<body>
+<!--
+  民生日照 門口簽到（含刷臉）
+  ・這個網頁只能連到自己的網站和 Google Apps Script（上面 Content-Security-Policy 規定的），不能把資料傳到別的地方。
+  ・網頁裡沒有任何學員資料：名單和大頭照是設定好的 iPad 用金鑰向試算表讀來的。
+  ・鏡頭畫面只在這台 iPad 上處理，不拍照、不存照片；臉部特徵只存在這台 iPad 的 Safari 裡。
+-->
+<div class="bar" id="bar" hidden>
+  <span class="name" id="barname">🧡 民生日照中心</span>
+  <span class="when"><span id="date2"></span><span id="time2"></span></span>
+</div>
+<div class="err" id="err" hidden></div>
+
+<section class="view center" id="v-setup" hidden>
+  <div class="box">
+    <h2>🔧 這台 iPad 還沒設定</h2>
+    <p>請工作人員打開「民生日照簽到主檔」試算表，按選單「簽到系統 → 設定門口刷臉 iPad」，再用這台 iPad 的 Safari 打開寄來的信、點裡面的連結。</p>
+    <p>也可以把設定連結貼在下面：</p>
+    <input class="txt" id="setupLink" placeholder="貼上設定連結" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <div class="row"><button class="ghost" id="setupSave">儲存設定</button><span class="hint" id="setupMsg"></span></div>
+  </div>
+</section>
+
+<section class="view center" id="v-home" hidden>
+  <span class="deco s1">🌞</span>
+  <div class="cam" id="cam" hidden>
+    <div class="camv" id="camv"><video id="v" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
+    <p id="camMsg">📷 看著鏡頭也能簽到</p>
+  </div>
+  <span class="deco s2">☁️</span><span class="deco s3">☁️</span><span class="deco s6">☁️</span>
+  <span class="deco s4">🌱🌼🌱</span><span class="deco s5">🐱🌱</span>
+  <div class="title" id="title">🧡 民生日照中心</div>
+  <div class="clock"><span id="date"></span><span id="time"></span></div>
+  <button class="big" id="go">👆 點我簽到</button>
+  <p class="cap">✅ 已簽到人數（按班級可以看名單）</p>
+  <div class="counts" id="counts"></div>
+</section>
+
+<section class="view" id="v-pick" hidden>
+  <div class="row">
+    <div class="chips" id="chips"></div>
+    <div class="pager"><button class="ghost" id="prev">▲ 上一頁</button><span id="pg"></span><button class="ghost" id="next">▼ 下一頁</button></div>
+    <button class="ghost" id="back">🏠 首頁</button>
+  </div>
+  <div class="grid" id="grid"></div>
+</section>
+
+<section class="view" id="v-board" hidden>
+  <div class="row"><h2 id="b-title"></h2><button class="ghost" id="bhome">🏠 首頁</button></div>
+  <div class="bscroll">
+    <p class="lab" id="b-inlab"></p><div class="bl" id="b-in"></div>
+    <p class="lab" id="b-outlab"></p><div class="bl" id="b-out"></div>
+  </div>
+</section>
+
+<section class="view center" id="v-done" data-state="wait" hidden>
+  <div class="av lg" id="d-av"></div>
+  <div class="check" id="d-badge"></div>
+  <p class="who" id="d-who"></p>
+  <p class="msg" id="d-msg"></p>
+  <p class="sub" id="d-sub"></p>
+  <div class="row">
+    <button class="ghost" id="retry">🔁 再試一次</button>
+    <button class="ghost" id="undo">按錯了，取消簽到</button>
+    <button class="ghost" id="home2">🏠 回首頁</button>
+  </div>
+</section>
+
+<section class="view" id="v-admin" hidden>
+  <div class="row"><h2>⚙️ 工作人員設定</h2><button class="ghost" id="ahome">🏠 回首頁</button></div>
+  <div class="adm">
+    <div class="acol">
+      <div class="camv big" id="camv2"><video id="v2" playsinline muted autoplay></video><canvas id="ov2"></canvas></div>
+      <p class="amsg" id="aMsg">右邊選一位學員按「登錄」，請他正對鏡頭、拿下口罩。</p>
+      <div class="abox">
+        <div class="arow"><b>刷臉簽到</b><button class="tog" id="faceTog">開</button><b>時段</b><button class="tog" id="hourTog">只有上午</button></div>
+        <p class="asmall" id="aStat"></p>
+        <div class="arow">
+          <button class="ghost sm" id="import" hidden>匯入測試頁的登錄資料</button>
+          <button class="ghost sm danger" id="wipe">全部清除臉部資料</button>
+          <button class="ghost sm danger" id="unset">清除這台 iPad 的連線設定</button>
+        </div>
+      </div>
+    </div>
+    <div class="acol">
+      <div class="chips" id="achips"></div>
+      <div class="alist" id="alist"></div>
+    </div>
+  </div>
+</section>
+
+<script src="face-api.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
