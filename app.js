@@ -482,10 +482,20 @@
     checkIn(p.id, '刷臉');
   }
 
-  // ===== 工作人員設定：在首頁「民生日照中心」那行字上按住 3 秒 =====
-  var pressT = null;
-  $('title').addEventListener('pointerdown', function () { clearTimeout(pressT); pressT = setTimeout(openAdmin, 3000); });
-  ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (ev) { $('title').addEventListener(ev, function () { clearTimeout(pressT); }); });
+  // ===== 工作人員設定：在首頁「民生日照中心」那行字上「連點 3 下」，或「按住 3 秒」（手指滑動也沒關係）=====
+  var pressT = null, taps = [], tt = $('title');
+  tt.addEventListener('pointerdown', function (e) {
+    clearTimeout(pressT); pressT = setTimeout(openAdmin, 3000);
+    try { tt.setPointerCapture(e.pointerId); } catch (x) {}   // 手指滑出字的範圍也繼續算
+  });
+  tt.addEventListener('pointerup', function () {
+    clearTimeout(pressT);
+    if (cur !== 'home') return;
+    var now = Date.now();
+    taps = taps.filter(function (t) { return now - t < 3000; }); taps.push(now);
+    if (taps.length >= 3) { taps = []; openAdmin(); }
+  });
+  tt.addEventListener('pointercancel', function () { clearTimeout(pressT); });
   var aFilter = '全部', aSel = null;
   function openAdmin() { if (busy) return; clearTimeout(timer); enr = null; aSel = null; show('admin'); renderAdmin(); adminMsg('右邊選一位學員按「登錄」，請他正對鏡頭、拿下口罩。'); }
   function adminMsg(t, cls) { var el = $('aMsg'); el.textContent = t; el.className = 'amsg' + (cls ? ' ' + cls : ''); }
