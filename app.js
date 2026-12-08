@@ -26,6 +26,13 @@
   function sleep(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
   function lsGet(k, def) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : def; } catch (e) { return def; } }
   function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
+  var VERSION = '12/08-2';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
+  // 鏡頭／睡眠相關的最近 12 件事，存在 iPad 裡（重新整理也留著），工作人員設定看得到
+  function logEv(t) {
+    var d = new Date(), a = lsGet('minsheng-door-events', []) || [];
+    a.push(pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + ' ' + t);
+    lsSet('minsheng-door-events', a.slice(-12));
+  }
 
   var CFG = lsGet(K_CFG, {}) || {};
   if (CFG.faceOn === undefined) CFG.faceOn = true;
@@ -408,8 +415,11 @@
       ['v', 'v2'].forEach(function (id) { var v = $(id); v.srcObject = stream; var p = v.play(); if (p && p.catch) p.catch(function () {}); });
       var mine = stream;
       stream.getVideoTracks().forEach(function (t) {   // 鏡頭被系統關掉 → 自動重開
-        t.addEventListener('ended', function () { if (mine === stream) restartCam(); });
+        t.addEventListener('ended', function () { if (mine === stream) { logEv('鏡頭被關掉'); restartCam(); } });
+        t.addEventListener('mute', function () { if (mine === stream) logEv('鏡頭暫停'); });
+        t.addEventListener('unmute', function () { if (mine === stream) logEv('鏡頭恢復'); });
       });
+      logEv('鏡頭開啟');
       camMsg('📷 看著鏡頭也能簽到');
     } catch (e) {
       camErr = e && e.name === 'NotAllowedError' ? '鏡頭沒有開啟：請到網址列左邊「網站設定」把相機改成「允許」' : '鏡頭打不開（' + (e && e.name || e) + '）';
@@ -425,12 +435,21 @@
     $('camv').classList.remove('seen');
   }
   function restartCam() { stopCam(); setTimeout(camWanted, 300); }
-  // 每幾秒檢查一次鏡頭：影像斷了就重開，影片被暫停就繼續播
+  // 每 3 秒檢查一次鏡頭：影像斷了、一直暫停、畫面卡住，就重開
+  var mutedSince = 0, lastT = -1, frozen = 0, moved = false;
   function camHealth() {
-    if (!stream || document.hidden) return;
+    if (!stream || document.hidden) { mutedSince = 0; frozen = 0; lastT = -1; moved = false; return; }
     var tr = stream.getVideoTracks()[0];
-    if (!tr || tr.readyState !== 'live') { restartCam(); return; }
-    ['v', 'v2'].forEach(function (id) { var v = $(id); if (v.srcObject && v.paused) { var p = v.play(); if (p && p.catch) p.catch(function () {}); } });
+    if (!tr || tr.readyState !== 'live') { logEv('鏡頭斷了，重開'); restartCam(); return; }
+    if (tr.muted) {                                   // iPad 睡眠回來常常是這樣：鏡頭還在，但沒有畫面
+      if (!mutedSince) mutedSince = Date.now();
+      else if (Date.now() - mutedSince > 4000) { mutedSince = 0; revive('鏡頭沒有畫面', true); return; }
+    } else mutedSince = 0;
+    ['v', 'v2'].forEach(function (id) { var v = $(id); if (v.srcObject && v.paused) { logEv('影片暫停，繼續播'); var p = v.play(); if (p && p.catch) p.catch(function () {}); } });
+    var v = $('v'), t = v.currentTime;                // 畫面卡住：時間曾經在走，後來停了 9 秒
+    if (lastT >= 0 && t !== lastT) { moved = true; frozen = 0; }
+    else if (moved && t === lastT && !v.paused) { if (++frozen >= 3) { frozen = 0; moved = false; lastT = -1; revive('畫面卡住', true); return; } }
+    lastT = t;
   }
   function ensureModels() {
     if (modelsReady || modelsLoading || !window.faceapi) return modelsLoading;
@@ -522,7 +541,8 @@
       '刷臉時段 ' + hours()[0] + '–' + hours()[1] + '（現在' + (inHours() ? '在' : '不在') + '時段內）',
       '鏡頭：' + (stream ? '已開啟' : camErr || '未開啟') + '；辨識程式：' + (modelsReady ? '已載入' : '載入中…') + (avg ? '；每次約 ' + avg + ' 毫秒' : ''),
       '標準：距離 ≤ ' + TH + '、差距 ≥ ' + MG + '、5 次中 ' + NEED + ' 次',
-      '上次自動重新整理：' + (ssGet('door_revive') || '沒有')
+      '程式版本：' + VERSION + '　上次自動重新整理：' + (ssGet('door_revive') || '沒有'),
+      '最近紀錄：' + ((lsGet('minsheng-door-events', []) || []).slice(-6).join('、') || '沒有')
     ].join('\n');
     var t = testImportable();
     $('import').hidden = !t.match.length;
@@ -657,8 +677,10 @@
     if (reloading || document.hidden) return;
     if (busy) { setTimeout(function () { revive(why, guard); }, 1000); return; }   // 正在簽到就等它送完
     var last = +ssGet('door_revive_at') || 0;
-    if (guard && Date.now() - last < 10 * 60000) { restartCam(); return; }        // 出錯造成的，10 分鐘內只重新整理一次
+    // 不會一直重新整理：1 分鐘內最多一次（出錯造成的 2 分鐘一次），太密就只重開鏡頭
+    if (Date.now() - last < (guard ? 120000 : 60000)) { logEv(why + '，重開鏡頭'); restartCam(); return; }
     reloading = true;
+    logEv(why + ' → 重新整理');
     try {
       sessionStorage.setItem('door_revive_at', String(Date.now()));
       sessionStorage.setItem('door_revive', hhmm() + '（' + why + '）');
@@ -666,15 +688,21 @@
     location.reload();
   }
   document.addEventListener('visibilitychange', function () {
-    if (document.hidden) { hiddenAt = Date.now(); stopCam(); releaseAwake(); return; }
-    if (hiddenAt && Date.now() - hiddenAt > 3000) { revive('iPad 再打開'); return; }
+    if (document.hidden) { hiddenAt = Date.now(); logEv('畫面關上'); stopCam(); releaseAwake(); return; }
+    var away = hiddenAt ? Math.round((Date.now() - hiddenAt) / 1000) : 0;
+    logEv('畫面打開（關了 ' + away + ' 秒）');
+    if (away > 3) { revive('iPad 再打開'); return; }
     hiddenAt = 0; load(); camWanted(); keepAwake();
   });
   window.addEventListener('pageshow', function (e) { if (e.persisted) revive('iPad 再打開'); });
-  setInterval(function () {   // 計時器停了很久＝iPad 剛從睡眠醒來（有時候不會發出上面的事件）
+  // 計時器停了很久＝iPad 剛從睡眠醒來（有時候不會發出上面的事件）。
+  // 剛開頁面時辨識程式暖機也會卡住幾秒，所以要停超過 30 秒才算睡眠。
+  window.addEventListener('focus', function () { if (Date.now() - beat > 30000) revive('從睡眠醒來'); });
+  setInterval(function () {
     var now = Date.now(), gap = now - beat; beat = now;
-    if (gap > 15000) revive('從睡眠醒來');
+    if (gap > 30000) { logEv('暫停了 ' + Math.round(gap / 1000) + ' 秒'); revive('從睡眠醒來'); }
   }, 2000);
+  setInterval(camHealth, 3000);
 
   // 刷臉時段內讓螢幕不要自動變暗、鎖定（iPad 支援才有效）
   var wake = null;
@@ -694,7 +722,7 @@
   start();
   setInterval(load, 60000);
   setInterval(function () {
-    setClock(); camWanted(); camHealth();
+    setClock(); camWanted();
     if (faceActive()) keepAwake(); else releaseAwake();
     if (cur === 'admin') renderAdminStat();
   }, 10000);
