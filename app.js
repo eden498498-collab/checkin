@@ -26,7 +26,7 @@
   function sleep(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
   function lsGet(k, def) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : def; } catch (e) { return def; } }
   function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
-  var VERSION = '12/09-4';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
+  var VERSION = '12/09-5';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
   // 鏡頭／睡眠相關的最近 12 件事，存在 iPad 裡（重新整理也留著），工作人員設定看得到
   function logEv(t) {
     var d = new Date(), a = lsGet('minsheng-door-events', []) || [];
@@ -628,23 +628,23 @@
   }
 
   async function loop(gen) {
-    var opts = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.5 });
+    var opts = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.5, maxResults: 4 });   // 最多同時看 4 張臉
     while (stream && gen === camGen && !document.hidden) {
       var admin = cur === 'admin', home = cur === 'home' && !busy && faceActive();
       if (!modelsReady || !(admin || home)) { await sleep(300); continue; }
       var v = $(admin ? 'v2' : 'v'), ov = $(admin ? 'ov2' : 'ov');
       if (v.paused || v.readyState < 2 || !v.videoWidth || !stream.getVideoTracks().some(function (t) { return t.readyState === 'live' && !t.muted; })) { await sleep(200); continue; }
-      var t0 = performance.now(), f = null;
+      var t0 = performance.now(), f = null, faces = [];
       try {
         detRun = { gen: gen, at: Date.now() };
-        f = await faceapi.detectSingleFace(v, opts).withFaceLandmarks().withFaceDescriptor();
+        faces = await faceapi.detectAllFaces(v, opts).withFaceLandmarks().withFaceDescriptors();
+        f = pickNearest(faces);
         if (detRun && detRun.gen === gen) detRun = null;
         if (!stream || gen !== camGen || document.hidden) break;
         if (v !== visibleVideo() || v.paused || v.readyState < 2 ||
             !stream.getVideoTracks().some(function (t) { return t.readyState === 'live' && !t.muted; })) continue;
-        if (f && f.detection.score < MIN_SCORE) f = null;
         var size = f ? f.detection.box.width / v.videoWidth : 0;
-        drawBox(ov, v, f, size);
+        drawBox(ov, v, f, size, faces);
         detErrs = 0;
       }
       catch (e) {   // 辨識一直出錯（iPad 睡眠後繪圖資源被收走）→ 重新整理頁面
@@ -660,23 +660,45 @@
       await sleep(f ? 60 : 250);
     }
   }
-  function drawBox(ov, v, f, size) {
+  // 畫面裡有好幾個人（一起進門、家屬陪同）：只認離鏡頭最近的那位，也就是臉最大的。
+  // 只比「是一張臉」把握夠高的：至少 MIN_SCORE，而且跟最有把握的那張差不到 0.2，
+  // 免得把衣服花紋、海報誤當成一張很大的臉。
+  function pickNearest(faces) {
+    var ok = (faces || []).filter(function (x) { return x.detection.score >= MIN_SCORE; });
+    if (!ok.length) return null;
+    var best = Math.max.apply(null, ok.map(function (x) { return x.detection.score; }));
+    ok = ok.filter(function (x) { return x.detection.score >= best - 0.2; });
+    ok.sort(function (a, b) { return b.detection.box.width - a.detection.box.width; });
+    return ok[0];
+  }
+  // 正在認的那位：綠框（太遠是黃框）；其他人：細的灰框，不會被簽到
+  function drawBox(ov, v, f, size, faces) {
     ov.width = v.videoWidth; ov.height = v.videoHeight;
     var g = ov.getContext('2d'); if (!g) throw new Error('CanvasUnavailable');
     g.clearRect(0, 0, ov.width, ov.height);
     if (ov.id === 'ov') $('camv').classList.toggle('seen', !!f && size >= MIN_FACE);
+    (faces || []).forEach(function (x) {
+      if (x === f || x.detection.score < MIN_SCORE) return;
+      var o = x.detection.box; g.lineWidth = Math.max(2, ov.width / 400);
+      g.strokeStyle = 'rgba(255,255,255,.7)'; g.strokeRect(o.x, o.y, o.width, o.height);
+    });
     if (!f) return;
     var b = f.detection.box; g.lineWidth = Math.max(4, ov.width / 160);
     g.strokeStyle = size < MIN_FACE ? '#f2a20a' : '#2f9e5f'; g.strokeRect(b.x, b.y, b.width, b.height);
   }
 
+  var missSince = 0, hintAt = 0;
   function recFrame(f, size) {
     var now = Date.now();
-    if (!f) { if (now - lastSeen > 1500) hist = []; return; }
+    if (!f) { if (now - lastSeen > 1500) { hist = []; missSince = 0; } return; }
     lastSeen = now;
     if (size < MIN_FACE) { camMsg('請靠近一點'); return; }
     var r = match(Array.from(f.descriptor));
     if (!r) return;
+    // 看到臉、距離也夠，3 秒都認不出來：多半是口罩或帽子遮住了
+    if (r.pass) missSince = 0;
+    else if (!missSince) missSince = now;
+    else if (now - missSince > 3000 && now - hintAt > 10000) { hintAt = now; camMsg('還認不出來：口罩請拉到下巴、帽子往上推，看著鏡頭', false, 5000); }
     var key = r.pass ? r.a.id : '-';
     hist.push(key); if (hist.length > WIN) hist.shift();
     var cnt = hist.filter(function (k) { return k === key; }).length;
