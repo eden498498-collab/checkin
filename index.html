@@ -167,50 +167,58 @@ h2 { margin:0; font-size:2.2rem; font-weight:900; }
 }
 
 /* ===== 刷臉：鏡頭開著時，首頁換成「大鏡頭」版面 =====
-   左：中心名稱、日期時間　中：大鏡頭（約佔畫面高度 2/3）　右：各班已簽到人數　下：點我簽到 */
-.camv { position:relative; width:100%; aspect-ratio:4 / 3; border-radius:22px; overflow:hidden; background:#2b1d10; border:5px solid var(--orange); }
+   橫放：左邊大鏡頭（佔滿高度）；右邊由上往下：中心名稱、日期時間、各班已簽到人數、點我簽到
+   直放：由上往下：中心名稱、日期時間、大鏡頭、各班人數、點我簽到
+   鏡頭框的長寬比跟著鏡頭畫面（iPad 直放時畫面是直的），整個畫面都看得到，頭不會被切掉。 */
+.camv { --camar:1.3333; position:relative; width:100%; aspect-ratio:var(--camar); border-radius:22px; overflow:hidden; background:#2b1d10; border:5px solid var(--orange); }
 .camv.seen { border-color:var(--ok); }
 .camv video, .camv canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; transform:scaleX(-1); }
-#v-home.cammode {
-  --camw: min(88vh, calc(100vw - 560px));
-  display:grid; justify-content:center; align-content:center; column-gap:28px; row-gap:14px;
-  grid-template-columns: minmax(0,1fr) var(--camw) minmax(0,1fr);
-  grid-template-rows: auto auto auto auto;
-  grid-template-areas: "title cam cap" "clock cam counts" ". cam counts" ". go .";
-}
-#v-home.cammode .title { grid-area:title; font-size:1.6rem; align-self:end; white-space:nowrap; }
-#v-home.cammode .clock { grid-area:clock; align-self:start; }
-#v-home.cammode #date { font-size:1.5rem; white-space:nowrap; }
-#v-home.cammode #time { font-size:4.8rem; }
-#v-home.cammode .cam { grid-area:cam; position:relative; width:var(--camw); }
-#v-home.cammode .camv { border-width:7px; border-radius:30px; }
-#camMsg { position:absolute; left:16px; right:16px; bottom:16px; margin:0; padding:8px 16px; border-radius:18px;
+#camMsg { position:absolute; left:16px; right:16px; bottom:16px; margin:0; padding:8px 16px; border-radius:18px; z-index:1;
   background:rgba(43,29,16,.62); color:#fff; font-size:2rem; font-weight:900; text-align:center; line-height:1.3; pointer-events:none; }
 #camMsg.ok { background:rgba(31,122,74,.88); }
-#v-home.cammode .cap { grid-area:cap; align-self:end; margin:0; font-size:1.1rem; }
-#v-home.cammode .counts { grid-area:counts; flex-direction:column; align-self:start; gap:16px; }
+#camRetry { position:absolute; left:50%; top:45%; transform:translate(-50%,-50%); z-index:2; }
+#v-home.cammode {
+  display:grid; gap:18px 28px; padding:18px 24px;
+  grid-template-columns: minmax(0,1fr) clamp(250px, 28vw, 340px);
+  grid-template-rows: minmax(0,1fr) auto auto auto auto auto minmax(0,1fr);
+  grid-template-areas: "cam ." "cam title" "cam clock" "cam cap" "cam counts" "cam go" "cam .";   /* 右邊整組上下置中，各班人數和「點我簽到」緊接在時鐘下面 */
+  align-items:center;
+}
+#v-home.cammode .cam { grid-area:cam; align-self:stretch; justify-self:stretch; min-width:0; min-height:0;
+  container-type:size; display:flex; align-items:center; justify-content:center; }
+#v-home.cammode .camv { width:min(100cqw, calc(100cqh * var(--camar))); border-width:7px; border-radius:30px; }
+#v-home.cammode .title { grid-area:title; font-size:2.2rem; white-space:nowrap; justify-self:center; }
+#v-home.cammode .clock { grid-area:clock; }
+#v-home.cammode #date { font-size:1.8rem; white-space:nowrap; }
+#v-home.cammode #time { font-size:6.2rem; }
+#v-home.cammode .cap { grid-area:cap; margin:8px 0 0; font-size:1.1rem; }
+#v-home.cammode .counts { grid-area:counts; flex-direction:column; gap:14px; justify-self:stretch; }
 #v-home.cammode .counts button { justify-content:center; padding:4px 16px; gap:10px; }
 #v-home.cammode .counts span { font-size:1.8rem; }
 #v-home.cammode .counts b { font-size:3.2rem; }
 #v-home.cammode .counts i { font-size:1.4rem; }
-#v-home.cammode #go { grid-area:go; justify-self:center; font-size:2.4rem; letter-spacing:.06em; padding:.35em 1.6em; border-radius:26px; box-shadow:0 7px 0 var(--orange-d); }
+#v-home.cammode #go { grid-area:go; justify-self:stretch; font-size:2.2rem; letter-spacing:.06em; padding:.35em .6em; border-radius:26px; box-shadow:0 7px 0 var(--orange-d); }
 #v-home.cammode .deco { display:none; }
-/* 直放 iPad：由上往下排 */
+/* 直放 iPad：由上往下排，名稱和日期時間放大 */
 @media (orientation:portrait) {
-  #v-home.cammode { --camw: min(92vw, 60vh * 4 / 3); grid-template-columns: var(--camw);
-    grid-template-rows: auto auto auto auto auto auto; grid-template-areas: "title" "clock" "cam" "cap" "counts" "go"; justify-items:center; }
-  #v-home.cammode .clock { flex-direction:row; gap:18px; align-items:baseline; }
-  #v-home.cammode #time { font-size:3.2rem; }
-  #v-home.cammode .counts { flex-direction:row; }
+  #v-home.cammode { grid-template-columns:minmax(0,1fr) auto; grid-template-rows:auto auto minmax(0,1fr) auto auto;
+    grid-template-areas:"title title" "clock clock" "cam cam" "cap cap" "counts go"; justify-items:center; row-gap:14px; column-gap:16px; }
+  #v-home.cammode .title { font-size:2.8rem; }
+  #v-home.cammode .clock { flex-direction:row; gap:24px; align-items:baseline; }
+  #v-home.cammode #date { font-size:2.3rem; }
+  #v-home.cammode #time { font-size:5rem; }
+  #v-home.cammode .counts { flex-direction:row; justify-self:end; }
+  #v-home.cammode #go { justify-self:start; align-self:stretch; padding:.2em 1em; }   /* 直放：各班人數和「點我簽到」排同一行，鏡頭可以更高 */
 }
-/* 很小的螢幕（手機）：鏡頭縮小 */
+/* 很小的螢幕（手機）：字縮小 */
 @media (max-width:760px), (max-height:560px) {
-  #v-home.cammode { column-gap:12px; row-gap:8px; padding:10px 12px; }
-  #v-home.cammode .title { font-size:1.2rem; } #v-home.cammode #date { font-size:1rem; } #v-home.cammode #time { font-size:2.4rem; }
+  #v-home.cammode { gap:8px 12px; padding:10px 12px; }
+  #v-home.cammode .title { font-size:1.3rem; } #v-home.cammode #date { font-size:1.05rem; } #v-home.cammode #time { font-size:2.6rem; }
   #v-home.cammode .counts button { padding:2px 8px; } #v-home.cammode .counts span { font-size:1.1rem; } #v-home.cammode .counts b { font-size:1.8rem; } #v-home.cammode .counts i { font-size:.9rem; }
   #v-home.cammode #go { font-size:1.4rem; }
   #camMsg { font-size:1rem; left:8px; right:8px; bottom:8px; padding:4px 8px; }
 }
+@media (max-height:560px) and (orientation:landscape) { #v-home.cammode { grid-template-columns:minmax(0,1fr) clamp(170px, 30vw, 240px); } }
 
 /* 「民生日照中心」：連點 3 下或按住 3 秒進工作人員設定；不讓 iPad 把手指滑動當成捲動 */
 #title { touch-action:none; padding:6px 18px; border-radius:16px; -webkit-touch-callout:none; }
@@ -225,7 +233,15 @@ input.txt { font:inherit; font-size:1.1rem; padding:12px 14px; border-radius:14p
 #v-admin { gap:12px; }
 .adm { flex:1; min-height:0; display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.15fr); gap:20px; }
 .acol { min-height:0; display:flex; flex-direction:column; gap:10px; }
-.camv.big { border-radius:24px; }
+/* 工作人員設定的鏡頭：用剩下的高度，長寬比跟著鏡頭畫面，不會被擠扁 */
+.camwrap { flex:1 1 0; min-height:160px; container-type:size; display:flex; align-items:center; justify-content:center; }
+.camv.big { border-radius:24px; width:min(100cqw, calc(100cqh * var(--camar))); }
+@media (orientation:portrait) {   /* 直放：工作人員設定整頁可以上下捲 */
+  #v-admin { overflow-y:auto; -webkit-overflow-scrolling:touch; }
+  #v-admin .adm { flex:none; }
+  #v-admin .acol { min-height:auto; }
+  .camwrap { flex:none; height:46vh; }
+}
 .amsg { margin:0; font-size:1.35rem; font-weight:900; min-height:2.8em; line-height:1.35; }
 .amsg.warn { color:var(--bad); }
 .amsg.ok { color:var(--ok-d); }
@@ -275,9 +291,10 @@ input.txt { font:inherit; font-size:1.1rem; padding:12px 14px; border-radius:14p
 <section class="view center" id="v-home" hidden>
   <span class="deco s1">🌞</span>
   <div class="cam" id="cam" hidden>
-    <div class="camv" id="camv"><video id="v" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
-    <p id="camMsg">📷 看著鏡頭也能簽到</p>
-    <button type="button" class="ghost" id="camRetry" hidden>重新開鏡頭</button>
+    <div class="camv" id="camv"><video id="v" playsinline muted autoplay></video><canvas id="ov"></canvas>
+      <p id="camMsg">📷 看著鏡頭也能簽到</p>
+      <button type="button" class="ghost" id="camRetry" hidden>重新開鏡頭</button>
+    </div>
   </div>
   <span class="deco s2">☁️</span><span class="deco s3">☁️</span><span class="deco s6">☁️</span>
   <span class="deco s4">🌱🌼🌱</span><span class="deco s5">🐱🌱</span>
@@ -322,7 +339,7 @@ input.txt { font:inherit; font-size:1.1rem; padding:12px 14px; border-radius:14p
   <div class="row"><h2>⚙️ 工作人員設定</h2><button class="ghost" id="ahome">🏠 回首頁</button></div>
   <div class="adm">
     <div class="acol">
-      <div class="camv big" id="camv2"><video id="v2" playsinline muted autoplay></video><canvas id="ov2"></canvas></div>
+      <div class="camwrap"><div class="camv big" id="camv2"><video id="v2" playsinline muted autoplay></video><canvas id="ov2"></canvas></div></div>
       <p class="amsg" id="aMsg">右邊選一位學員按「登錄」，請他正對鏡頭、拿下口罩。</p>
       <div class="abox">
         <div class="arow"><b>刷臉簽到</b><button class="tog" id="faceTog">開</button><b>時段</b><button class="tog" id="hourTog">只有上午</button></div>
@@ -342,6 +359,6 @@ input.txt { font:inherit; font-size:1.1rem; padding:12px 14px; border-radius:14p
 </section>
 
 <script src="face-api.js"></script>
-<script src="app.js?v=1209-2"></script>
+<script src="app.js?v=1209-4"></script>
 </body>
 </html>

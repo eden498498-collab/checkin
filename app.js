@@ -26,7 +26,7 @@
   function sleep(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
   function lsGet(k, def) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : def; } catch (e) { return def; } }
   function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
-  var VERSION = '12/09-2';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
+  var VERSION = '12/09-4';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
   // 鏡頭／睡眠相關的最近 12 件事，存在 iPad 裡（重新整理也留著），工作人員設定看得到
   function logEv(t) {
     var d = new Date(), a = lsGet('minsheng-door-events', []) || [];
@@ -413,11 +413,17 @@
   function cameraMessage(s) { camErr = s; camMsg(s, false, 0); logEv(s); }
   // 有新的影格才算有畫面。iPad Safari 15.4 以上用 requestVideoFrameCallback（影格真的送到才會叫），
   // 不支援的才看影片時間有沒有在走。
-  var frameSeq = 0;
+  var frameSeq = 0, lastCbAt = 0, steadySince = 0;
   function watchFrames(v, mine) {
-    frameSeq = 0;
+    frameSeq = 0; lastCbAt = 0;
     if (!v.requestVideoFrameCallback) return;
-    var cb = function () { if (mine !== stream || v !== activeVideo) return; frameSeq++; v.requestVideoFrameCallback(cb); };
+    var cb = function () {
+      if (mine !== stream || v !== activeVideo) return;
+      var now = Date.now();
+      if (now - lastCbAt > 1500) steadySince = now;   // 中間斷了超過 1.5 秒，「連續正常」重新算
+      lastCbAt = now; frameSeq++;
+      v.requestVideoFrameCallback(cb);
+    };
     v.requestVideoFrameCallback(cb);
   }
   function frameMark(v) { return v.requestVideoFrameCallback ? frameSeq : v.currentTime; }
@@ -456,21 +462,36 @@
       } else logEv('影片播放失敗：' + (e && e.name || '未知'));
     });
   }
-  // 有人點螢幕任何地方，就在這個點擊裡直接播放（Safari 只在使用者點擊時放行）
-  var playRevived = false, tapPlayAt = 0;
+  // 有人點螢幕任何地方，就在這個點擊裡直接播放（Safari 只在使用者操作時放行）。
+  // 觸控要等手指「放開」才算使用者操作（pointerup／touchend），滑鼠是「按下」就算；
+  // 同一下會試兩三次（哪個事件先算數不一定），任何一次成功就好。
+  var playRevived = false, tapPlay = null;
   function playFromTap() {
-    if (!(stream && permissionHint && activeVideo)) return false;
     var v = activeVideo, mine = stream;
-    permissionHint = false; tapPlayAt = Date.now();
-    function blocked() { if (mine === stream && v === activeVideo) { permissionHint = true; cameraMessage('無法播放，請確認 Safari 相機權限，或改點姓名簽到'); } }
+    if (!(mine && v)) return false;
+    var same = tapPlay && tapPlay.state === 'pending' && Date.now() - tapPlay.at < 1000;
+    if (!permissionHint && !same) return false;
+    permissionHint = false;
+    var me = same ? tapPlay : (tapPlay = { at: Date.now(), state: 'pending', tries: 0 });
+    me.tries++;
+    function blocked() {
+      if (--me.tries > 0 || me.state === 'ok') return;          // 同一下的其他嘗試還在跑，或已經成功
+      me.state = 'fail';
+      if (mine === stream && v === activeVideo && v.paused) { permissionHint = true; cameraMessage('無法播放，請再點一次，或改點姓名簽到'); }
+    }
     try {
       Promise.resolve(v.play()).then(function () {
+        me.tries--;
+        if (me.state === 'ok') return;
+        me.state = 'ok';
         if (mine === stream && v === activeVideo) { camErr = ''; retryButton(false); logEv('點一下後影片開始播放'); }
       }, blocked);
     } catch (e) { blocked(); }
     return true;
   }
-  document.addEventListener('pointerdown', playFromTap, true);
+  document.addEventListener('pointerup', function (e) { if (e.pointerType !== 'mouse') playFromTap(); }, true);
+  document.addEventListener('touchend', playFromTap, true);
+  document.addEventListener('pointerdown', function (e) { if (e.pointerType === 'mouse') playFromTap(); }, true);
   function camWanted() {
     var big = faceActive() && configured();
     $('cam').hidden = !big; $('v-home').classList.toggle('cammode', big);
@@ -548,7 +569,8 @@
   }
   $('camRetry').onclick = function () {
     if (!wantCamera()) return;
-    if (Date.now() - tapPlayAt < 1500) return;              // 這一下已經在 pointerdown 播放了，不要再關掉鏡頭
+    // 這一下已經在試著播放（還在等結果或已成功）就不要關掉鏡頭；上次失敗了就照樣再試
+    if (tapPlay && tapPlay.state !== 'fail' && Date.now() - tapPlay.at < 1500) return;
     if (stream && permissionHint && activeVideo) { playFromTap(); return; }
     stopCam(); permissionBlocked = false; retryAt = 0; camFails = 0; deniedFails = 0; startCam();
   };
@@ -565,6 +587,10 @@
     syncVideo();
     if (permissionHint) return;
     if (!modelsReady && !modelsLoading && Date.now() - lastModelTry >= 8000) ensureModels();
+    // 辨識程式載入 45 秒都沒回來（網路卡住）→ 重新整理；剛整理過就只重新載入
+    if (!modelsReady && modelsLoading && now - lastModelTry > 45000) {
+      modelsLoading = null; revive('辨識程式載入沒有回應', true); return;
+    }
     if (late) { lastFrameAt = now; return; }   // 這次檢查本身遲到了（辨識程式暖機會卡住畫面幾秒），不算沒畫面
     // 鏡頭有畫面，但辨識超過 20 秒沒回來（綠框不會出現）→ 重新整理（會等簽到寫完）
     if (detRun && detRun.gen === camGen && now - detRun.at > 20000) { detRun = null; revive('辨識沒有回應', true); return; }
@@ -573,15 +599,19 @@
       var first = lastFrameTime === -1;
       lastFrameTime = t; lastFrameAt = now;
       if (first) {
-        firstFrameAt = now; camErr = ''; retryButton(false); logEv('相機畫面已恢復');
+        firstFrameAt = now; if (!v.requestVideoFrameCallback) steadySince = now;
+        camErr = ''; retryButton(false); logEv('相機畫面已恢復');
         camMsg(modelsReady ? '📷 看著鏡頭也能簽到' : '載入辨識程式…', false, 0);
-      } else if (now - firstFrameAt >= 10000 && (camFails || noFrame.length)) {
-        camFails = 0; noFrame = [];     // 畫面連續正常 10 秒，才把之前的故障紀錄清掉
+      } else if (now - steadySince >= 10000 && (camFails || noFrame.length)) {
+        camFails = 0; noFrame = [];     // 畫面「連續」正常 10 秒（中間沒斷），才把之前的故障紀錄清掉
       }
-    } else if (now - lastFrameAt > 6500) {
-      noFrame = noFrame.filter(function (x) { return now - x < 60000; }); noFrame.push(now);
-      if (noFrame.length >= 2) { noFrame = []; revive('鏡頭一直沒有畫面', true); return; }
-      logEv('鏡頭無新影格，重開'); restartCam();
+    } else {
+      if (!v.requestVideoFrameCallback) steadySince = now;   // 這 3 秒沒有新畫面：連續正常重新算
+      if (now - lastFrameAt > 6500) {
+        noFrame = noFrame.filter(function (x) { return now - x < 60000; }); noFrame.push(now);
+        if (noFrame.length >= 2) { noFrame = []; revive('鏡頭一直沒有畫面', true); return; }
+        logEv('鏡頭無新影格，重開'); restartCam();
+      }
     }
   }
   function ensureModels() {
@@ -805,6 +835,13 @@
     CFG.url = s.url; CFG.key = s.key; saveCfg(); $('setupLink').value = '';
     start();
   };
+
+  // 鏡頭框的長寬比跟著鏡頭畫面（iPad 直放時畫面是直的），整個畫面都看得到
+  ['v', 'v2'].forEach(function (id) {
+    var v = $(id), box = v.parentNode;
+    var fit = function () { if (v.videoWidth && v.videoHeight) box.style.setProperty('--camar', (v.videoWidth / v.videoHeight).toFixed(4)); };
+    v.addEventListener('loadedmetadata', fit); v.addEventListener('resize', fit);
+  });
 
   // ===== 開始 =====
   $('go').onclick = function () { render(); show('pick'); $('grid').scrollTop = 0; pager(); };
