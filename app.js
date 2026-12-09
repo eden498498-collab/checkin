@@ -26,7 +26,7 @@
   function sleep(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
   function lsGet(k, def) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : def; } catch (e) { return def; } }
   function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
-  var VERSION = '12/09-1';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
+  var VERSION = '12/09-2';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
   // 鏡頭／睡眠相關的最近 12 件事，存在 iPad 裡（重新整理也留著），工作人員設定看得到
   function logEv(t) {
     var d = new Date(), a = lsGet('minsheng-door-events', []) || [];
@@ -446,10 +446,31 @@
       playPending = false;
       if (e && e.name === 'NotAllowedError') {
         permissionHint = true; retryButton(true);
-        cameraMessage('影片無法自動播放，請點「重新開鏡頭」');
+        cameraMessage('影片無法自動播放：點一下螢幕，或點「重新開鏡頭」，也可以點姓名簽到');
+        // 先自動試一次：重新整理網頁（這個網頁只試一次，而且 2 分鐘內最多重新整理一次）。
+        // Safari 還是要人點的話（例如省電模式），就等有人點螢幕任何地方。
+        if (!playRevived) {
+          playRevived = true;
+          setTimeout(function () { if (permissionHint && stream === mine) revive('影片無法自動播放', true); }, 3000);
+        }
       } else logEv('影片播放失敗：' + (e && e.name || '未知'));
     });
   }
+  // 有人點螢幕任何地方，就在這個點擊裡直接播放（Safari 只在使用者點擊時放行）
+  var playRevived = false, tapPlayAt = 0;
+  function playFromTap() {
+    if (!(stream && permissionHint && activeVideo)) return false;
+    var v = activeVideo, mine = stream;
+    permissionHint = false; tapPlayAt = Date.now();
+    function blocked() { if (mine === stream && v === activeVideo) { permissionHint = true; cameraMessage('無法播放，請確認 Safari 相機權限，或改點姓名簽到'); } }
+    try {
+      Promise.resolve(v.play()).then(function () {
+        if (mine === stream && v === activeVideo) { camErr = ''; retryButton(false); logEv('點一下後影片開始播放'); }
+      }, blocked);
+    } catch (e) { blocked(); }
+    return true;
+  }
+  document.addEventListener('pointerdown', playFromTap, true);
   function camWanted() {
     var big = faceActive() && configured();
     $('cam').hidden = !big; $('v-home').classList.toggle('cammode', big);
@@ -481,7 +502,7 @@
       if (!current()) { stopTracks(s); return; }
       pending = null;
       if (!wantCamera()) { stopTracks(s); return; }
-      stream = s; camErr = ''; retryAt = 0; camFails = 0; retryButton(false);
+      stream = s; camErr = ''; retryAt = 0; deniedFails = 0; retryButton(false);
       s.getVideoTracks().forEach(function (t) {
         t.addEventListener('ended', function () {
           if (s === stream && wantCamera()) { logEv('鏡頭中斷，重開'); restartCam(); }
@@ -498,20 +519,21 @@
     });
   }
   // 鏡頭打不開：5 秒後自動再試；連續 2 次就重新整理網頁（剛打開網頁時最穩，2 分鐘內最多一次）。
-  // 只有連續 3 次「權限被拒」才停下來，等工作人員到 Safari 設定允許相機、再點「重新開鏡頭」。
-  var camFails = 0;
+  // 只有「連續」3 次權限被拒才停下來，等工作人員到 Safari 設定允許相機、再點「重新開鏡頭」；
+  // 中間夾著忙碌、逾時這類暫時的故障，就不算連續。
+  var camFails = 0, deniedFails = 0;
   function camFail(name) {
-    camFails++;
     var denied = name === 'NotAllowedError' || name === 'SecurityError';
+    camFails++; deniedFails = denied ? deniedFails + 1 : 0;
     retryAt = Date.now() + 5000; retryButton(true);
     cameraMessage(denied ? '相機權限被拒絕：請在 Safari「網站設定」把相機設成「允許」'
       : '鏡頭打不開（' + name + '），自動重試中，也可以點姓名簽到');
-    if (denied && camFails >= 3) permissionBlocked = true;
+    if (deniedFails >= 3) permissionBlocked = true;
     else if (camFails >= 2) revive('鏡頭打不開', true);
     if (cur === 'admin') renderAdminStat();
   }
   function stopCam() {
-    ++cameraTicket; ++camGen; pending = null; clearTimeout(retryTimer); retryTimer = null;
+    ++cameraTicket; ++camGen; pending = null; clearTimeout(retryTimer); retryTimer = null; detRun = null; firstFrameAt = 0;
     var old = stream; stream = null; stopTracks(old);
     ['v', 'v2'].forEach(function (id) { $(id).srcObject = null; });
     activeVideo = null; playPending = false; permissionHint = false;
@@ -526,26 +548,13 @@
   }
   $('camRetry').onclick = function () {
     if (!wantCamera()) return;
-    if (stream && permissionHint && activeVideo) {
-      // 直接在使用者真實的點擊事件內呼叫 play()。
-      var v = activeVideo, mine = stream;
-      permissionHint = false;
-      try {
-        Promise.resolve(v.play()).then(function () {
-          if (mine === stream && v === activeVideo) { camErr = ''; retryButton(false); }
-        }, function () {
-          if (mine === stream && v === activeVideo) {
-            permissionHint = true; cameraMessage('無法播放，請確認 Safari 相機權限或改點姓名');
-          }
-        });
-      } catch (e) { permissionHint = true; cameraMessage('無法播放，請確認 Safari 相機權限或改點姓名'); }
-      return;
-    }
-    stopCam(); permissionBlocked = false; retryAt = 0; camFails = 0; startCam();
+    if (Date.now() - tapPlayAt < 1500) return;              // 這一下已經在 pointerdown 播放了，不要再關掉鏡頭
+    if (stream && permissionHint && activeVideo) { playFromTap(); return; }
+    stopCam(); permissionBlocked = false; retryAt = 0; camFails = 0; deniedFails = 0; startCam();
   };
   // 沒有第一幀也算故障，不能只檢查「曾經播過、後來卡住」。
   // 重開鏡頭 1 分鐘內 2 次都沒畫面，就重新整理網頁。
-  var lastHealthAt = 0, noFrame = [];
+  var lastHealthAt = 0, noFrame = [], firstFrameAt = 0, detRun = null;
   function camHealth() {
     var now = Date.now(), late = lastHealthAt && now - lastHealthAt > 5000; lastHealthAt = now;
     if (!wantCamera() || retryTimer) return;
@@ -557,13 +566,17 @@
     if (permissionHint) return;
     if (!modelsReady && !modelsLoading && Date.now() - lastModelTry >= 8000) ensureModels();
     if (late) { lastFrameAt = now; return; }   // 這次檢查本身遲到了（辨識程式暖機會卡住畫面幾秒），不算沒畫面
+    // 鏡頭有畫面，但辨識超過 20 秒沒回來（綠框不會出現）→ 重新整理（會等簽到寫完）
+    if (detRun && detRun.gen === camGen && now - detRun.at > 20000) { detRun = null; revive('辨識沒有回應', true); return; }
     var t = frameMark(v);
     if (!tr.muted && !v.paused && v.readyState >= 2 && v.videoWidth && t > 0 && t !== lastFrameTime) {
       var first = lastFrameTime === -1;
       lastFrameTime = t; lastFrameAt = now;
       if (first) {
-        camErr = ''; camFails = 0; noFrame = []; retryButton(false); logEv('相機畫面已恢復');
+        firstFrameAt = now; camErr = ''; retryButton(false); logEv('相機畫面已恢復');
         camMsg(modelsReady ? '📷 看著鏡頭也能簽到' : '載入辨識程式…', false, 0);
+      } else if (now - firstFrameAt >= 10000 && (camFails || noFrame.length)) {
+        camFails = 0; noFrame = [];     // 畫面連續正常 10 秒，才把之前的故障紀錄清掉
       }
     } else if (now - lastFrameAt > 6500) {
       noFrame = noFrame.filter(function (x) { return now - x < 60000; }); noFrame.push(now);
@@ -593,7 +606,9 @@
       if (v.paused || v.readyState < 2 || !v.videoWidth || !stream.getVideoTracks().some(function (t) { return t.readyState === 'live' && !t.muted; })) { await sleep(200); continue; }
       var t0 = performance.now(), f = null;
       try {
+        detRun = { gen: gen, at: Date.now() };
         f = await faceapi.detectSingleFace(v, opts).withFaceLandmarks().withFaceDescriptor();
+        if (detRun && detRun.gen === gen) detRun = null;
         if (!stream || gen !== camGen || document.hidden) break;
         if (v !== visibleVideo() || v.paused || v.readyState < 2 ||
             !stream.getVideoTracks().some(function (t) { return t.readyState === 'live' && !t.muted; })) continue;
@@ -603,6 +618,7 @@
         detErrs = 0;
       }
       catch (e) {   // 辨識一直出錯（iPad 睡眠後繪圖資源被收走）→ 重新整理頁面
+        if (detRun && detRun.gen === gen) detRun = null;
         if (!stream || gen !== camGen || document.hidden) break;
         if (++detErrs >= 5) { detErrs = 0; revive('辨識程式出錯', true); }
         await sleep(1000); continue;
