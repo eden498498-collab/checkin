@@ -26,7 +26,7 @@
   function sleep(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
   function lsGet(k, def) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : def; } catch (e) { return def; } }
   function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
-  var VERSION = '12/08-2';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
+  var VERSION = '12/09-1';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
   // 鏡頭／睡眠相關的最近 12 件事，存在 iPad 裡（重新整理也留著），工作人員設定看得到
   function logEv(t) {
     var d = new Date(), a = lsGet('minsheng-door-events', []) || [];
@@ -332,6 +332,7 @@
   }
   function dragShift(dy) { return dy > SLOP ? dy - SLOP : dy < -SLOP ? dy + SLOP : 0; }
   document.addEventListener('pointerdown', function (e) {
+    if (btnFrom(e.target) === $('camRetry')) { g0 = null; return; }
     lastDown = Date.now();
     if (!e.isPrimary) { if (g0 && g0.drag) goPage(g0.page); g0 = null; return; }
     var g = $('grid'), inGrid = !$('v-pick').hidden && !!(e.target.closest && e.target.closest('#grid'));
@@ -355,6 +356,7 @@
     if (btnFrom(document.elementFromPoint(e.clientX, e.clientY)) === s.btn) fire(s.btn);
   }, true);
   document.addEventListener('click', function (e) {
+    if (btnFrom(e.target) === $('camRetry')) return;
     if (!firing && e.detail > 0 && Date.now() - lastDown < 5000) { e.stopPropagation(); e.preventDefault(); }
   }, true);
   document.addEventListener('contextmenu', function (e) { e.preventDefault(); });
@@ -398,89 +400,215 @@
     if (holdMs) msgTimer = setTimeout(function () { msgTimer = null; $('camMsg').textContent = '📷 看著鏡頭也能簽到'; $('camMsg').className = ''; }, holdMs);
   }
 
-  // 什麼時候要開鏡頭：首頁且刷臉開著（時段內、有人登錄），或在工作人員設定頁
+  // 應用程式回到前景才開鏡頭。權限被拒時，保留點姓名與手動重開。
+  var cameraTicket = 0, pending = null, retryAt = 0, permissionBlocked = false;
+  var retryTimer = null, activeVideo = null, permissionHint = false;
+  var lastFrameTime = -1, lastFrameAt = 0, playPending = false, lastModelTry = -1e20;
+  function wantCamera() {
+    return !document.hidden && (cur === 'admin' ||
+      (configured() && faceActive() && ['home', 'pick', 'done', 'board'].indexOf(cur) >= 0));
+  }
+  function visibleVideo() { return cur === 'admin' ? $('v2') : cur === 'home' ? $('v') : null; }
+  function retryButton(on) { $('camRetry').hidden = !on; }
+  function cameraMessage(s) { camErr = s; camMsg(s, false, 0); logEv(s); }
+  // 有新的影格才算有畫面。iPad Safari 15.4 以上用 requestVideoFrameCallback（影格真的送到才會叫），
+  // 不支援的才看影片時間有沒有在走。
+  var frameSeq = 0;
+  function watchFrames(v, mine) {
+    frameSeq = 0;
+    if (!v.requestVideoFrameCallback) return;
+    var cb = function () { if (mine !== stream || v !== activeVideo) return; frameSeq++; v.requestVideoFrameCallback(cb); };
+    v.requestVideoFrameCallback(cb);
+  }
+  function frameMark(v) { return v.requestVideoFrameCallback ? frameSeq : v.currentTime; }
+  function syncVideo() {
+    var v = visibleVideo();
+    if (activeVideo !== v) {
+      if (activeVideo) activeVideo.srcObject = null;
+      activeVideo = v; playPending = false; permissionHint = false;
+      lastFrameTime = -1; lastFrameAt = Date.now();
+    }
+    if (!v || !stream || document.hidden) return;
+    if (v.srcObject !== stream) {
+      v.muted = true; v.playsInline = true; v.srcObject = stream;
+      watchFrames(v, stream);
+    }
+    if (!v.paused || playPending || permissionHint) return;
+    var mine = stream;
+    playPending = true;
+    Promise.resolve().then(function () {
+      if (stream !== mine || activeVideo !== v || document.hidden || permissionHint) return;
+      return v.play();
+    }).then(function () {
+      if (stream === mine && v === activeVideo) playPending = false;
+    }, function (e) {
+      if (stream !== mine || v !== activeVideo || !wantCamera()) return;
+      playPending = false;
+      if (e && e.name === 'NotAllowedError') {
+        permissionHint = true; retryButton(true);
+        cameraMessage('影片無法自動播放，請點「重新開鏡頭」');
+      } else logEv('影片播放失敗：' + (e && e.name || '未知'));
+    });
+  }
   function camWanted() {
-    var want = (cur === 'admin') || (faceActive() && ['home', 'pick', 'done', 'board'].indexOf(cur) >= 0);
     var big = faceActive() && configured();
     $('cam').hidden = !big; $('v-home').classList.toggle('cammode', big);
-    if (want) startCam(); else if (stream) stopCam();
+    if (!wantCamera()) {
+      if (stream || pending || retryTimer) stopCam();
+      return;
+    }
+    if (stream) syncVideo(); else if (!retryTimer) startCam();
   }
-  async function startCam() {
-    if (stream || camStarting) return;
-    if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { camErr = '這個瀏覽器不能開鏡頭'; camMsg(camErr, false, 0); return; }
-    camStarting = true;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
-      camErr = '';
-      ['v', 'v2'].forEach(function (id) { var v = $(id); v.srcObject = stream; var p = v.play(); if (p && p.catch) p.catch(function () {}); });
-      var mine = stream;
-      stream.getVideoTracks().forEach(function (t) {   // 鏡頭被系統關掉 → 自動重開
-        t.addEventListener('ended', function () { if (mine === stream) { logEv('鏡頭被關掉'); restartCam(); } });
-        t.addEventListener('mute', function () { if (mine === stream) logEv('鏡頭暫停'); });
-        t.addEventListener('unmute', function () { if (mine === stream) logEv('鏡頭恢復'); });
+  function stopTracks(s) { if (s) s.getTracks().forEach(function (t) { t.stop(); }); }
+  function startCam() {
+    if (!wantCamera() || stream || pending || permissionBlocked || Date.now() < retryAt) return;
+    if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) {
+      if (!permissionBlocked) cameraMessage('請用 iPad 的 Safari 開啟 HTTPS 簽到頁');
+      permissionBlocked = true; retryButton(true); return;
+    }
+    var ticket = ++cameraTicket, timeout;
+    try { pending = navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false
+    }); } catch (e) { pending = Promise.reject(e); }
+    function current() { return ticket === cameraTicket; }
+    timeout = setTimeout(function () {
+      if (!current()) return;
+      ++cameraTicket; pending = null;
+      camFail('相機沒有回應');
+    }, 12000);
+    Promise.resolve(pending).then(function (s) {
+      clearTimeout(timeout);
+      if (!current()) { stopTracks(s); return; }
+      pending = null;
+      if (!wantCamera()) { stopTracks(s); return; }
+      stream = s; camErr = ''; retryAt = 0; camFails = 0; retryButton(false);
+      s.getVideoTracks().forEach(function (t) {
+        t.addEventListener('ended', function () {
+          if (s === stream && wantCamera()) { logEv('鏡頭中斷，重開'); restartCam(); }
+        });
       });
-      logEv('鏡頭開啟');
-      camMsg('📷 看著鏡頭也能簽到');
-    } catch (e) {
-      camErr = e && e.name === 'NotAllowedError' ? '鏡頭沒有開啟：請到網址列左邊「網站設定」把相機改成「允許」' : '鏡頭打不開（' + (e && e.name || e) + '）';
-      camMsg(camErr); stream = null;
-    } finally { camStarting = false; }
-    if (stream) { ensureModels(); loop(++camGen); }   // 舊的辨識迴圈看到編號不同就會自己停
+      logEv('鏡頭開啟'); camMsg('正在恢復相機畫面…', false, 0);
+      syncVideo(); ensureModels(); loop(++camGen);
+      if (cur === 'admin') renderAdminStat();
+    }, function (e) {
+      clearTimeout(timeout);
+      if (!current()) return;
+      pending = null;
+      camFail(e && e.name || '未知');
+    });
+  }
+  // 鏡頭打不開：5 秒後自動再試；連續 2 次就重新整理網頁（剛打開網頁時最穩，2 分鐘內最多一次）。
+  // 只有連續 3 次「權限被拒」才停下來，等工作人員到 Safari 設定允許相機、再點「重新開鏡頭」。
+  var camFails = 0;
+  function camFail(name) {
+    camFails++;
+    var denied = name === 'NotAllowedError' || name === 'SecurityError';
+    retryAt = Date.now() + 5000; retryButton(true);
+    cameraMessage(denied ? '相機權限被拒絕：請在 Safari「網站設定」把相機設成「允許」'
+      : '鏡頭打不開（' + name + '），自動重試中，也可以點姓名簽到');
+    if (denied && camFails >= 3) permissionBlocked = true;
+    else if (camFails >= 2) revive('鏡頭打不開', true);
     if (cur === 'admin') renderAdminStat();
   }
   function stopCam() {
-    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
-    stream = null; ['v', 'v2'].forEach(function (id) { $(id).srcObject = null; });
-    [$('ov'), $('ov2')].forEach(function (c) { c.getContext('2d').clearRect(0, 0, c.width, c.height); });
+    ++cameraTicket; ++camGen; pending = null; clearTimeout(retryTimer); retryTimer = null;
+    var old = stream; stream = null; stopTracks(old);
+    ['v', 'v2'].forEach(function (id) { $(id).srcObject = null; });
+    activeVideo = null; playPending = false; permissionHint = false;
+    lastFrameTime = -1; lastFrameAt = 0; hist = []; lastSeen = 0; detErrs = 0;
+    clearTimeout(msgTimer); msgTimer = null;
+    [$('ov'), $('ov2')].forEach(function (c) { var ctx = c.getContext('2d'); if (ctx) ctx.clearRect(0, 0, c.width, c.height); });
     $('camv').classList.remove('seen');
   }
-  function restartCam() { stopCam(); setTimeout(camWanted, 300); }
-  // 每 3 秒檢查一次鏡頭：影像斷了、一直暫停、畫面卡住，就重開
-  var mutedSince = 0, lastT = -1, frozen = 0, moved = false;
+  function restartCam() {
+    stopCam();
+    if (wantCamera()) retryTimer = setTimeout(function () { retryTimer = null; camWanted(); }, 350);
+  }
+  $('camRetry').onclick = function () {
+    if (!wantCamera()) return;
+    if (stream && permissionHint && activeVideo) {
+      // 直接在使用者真實的點擊事件內呼叫 play()。
+      var v = activeVideo, mine = stream;
+      permissionHint = false;
+      try {
+        Promise.resolve(v.play()).then(function () {
+          if (mine === stream && v === activeVideo) { camErr = ''; retryButton(false); }
+        }, function () {
+          if (mine === stream && v === activeVideo) {
+            permissionHint = true; cameraMessage('無法播放，請確認 Safari 相機權限或改點姓名');
+          }
+        });
+      } catch (e) { permissionHint = true; cameraMessage('無法播放，請確認 Safari 相機權限或改點姓名'); }
+      return;
+    }
+    stopCam(); permissionBlocked = false; retryAt = 0; camFails = 0; startCam();
+  };
+  // 沒有第一幀也算故障，不能只檢查「曾經播過、後來卡住」。
+  // 重開鏡頭 1 分鐘內 2 次都沒畫面，就重新整理網頁。
+  var lastHealthAt = 0, noFrame = [];
   function camHealth() {
-    if (!stream || document.hidden) { mutedSince = 0; frozen = 0; lastT = -1; moved = false; return; }
-    var tr = stream.getVideoTracks()[0];
+    var now = Date.now(), late = lastHealthAt && now - lastHealthAt > 5000; lastHealthAt = now;
+    if (!wantCamera() || retryTimer) return;
+    if (!stream) { startCam(); return; }
+    var tr = stream.getVideoTracks()[0], v = visibleVideo();
     if (!tr || tr.readyState !== 'live') { logEv('鏡頭斷了，重開'); restartCam(); return; }
-    if (tr.muted) {                                   // iPad 睡眠回來常常是這樣：鏡頭還在，但沒有畫面
-      if (!mutedSince) mutedSince = Date.now();
-      else if (Date.now() - mutedSince > 4000) { mutedSince = 0; revive('鏡頭沒有畫面', true); return; }
-    } else mutedSince = 0;
-    ['v', 'v2'].forEach(function (id) { var v = $(id); if (v.srcObject && v.paused) { logEv('影片暫停，繼續播'); var p = v.play(); if (p && p.catch) p.catch(function () {}); } });
-    var v = $('v'), t = v.currentTime;                // 畫面卡住：時間曾經在走，後來停了 9 秒
-    if (lastT >= 0 && t !== lastT) { moved = true; frozen = 0; }
-    else if (moved && t === lastT && !v.paused) { if (++frozen >= 3) { frozen = 0; moved = false; lastT = -1; revive('畫面卡住', true); return; } }
-    lastT = t;
+    if (!v) return;
+    syncVideo();
+    if (permissionHint) return;
+    if (!modelsReady && !modelsLoading && Date.now() - lastModelTry >= 8000) ensureModels();
+    if (late) { lastFrameAt = now; return; }   // 這次檢查本身遲到了（辨識程式暖機會卡住畫面幾秒），不算沒畫面
+    var t = frameMark(v);
+    if (!tr.muted && !v.paused && v.readyState >= 2 && v.videoWidth && t > 0 && t !== lastFrameTime) {
+      var first = lastFrameTime === -1;
+      lastFrameTime = t; lastFrameAt = now;
+      if (first) {
+        camErr = ''; camFails = 0; noFrame = []; retryButton(false); logEv('相機畫面已恢復');
+        camMsg(modelsReady ? '📷 看著鏡頭也能簽到' : '載入辨識程式…', false, 0);
+      }
+    } else if (now - lastFrameAt > 6500) {
+      noFrame = noFrame.filter(function (x) { return now - x < 60000; }); noFrame.push(now);
+      if (noFrame.length >= 2) { noFrame = []; revive('鏡頭一直沒有畫面', true); return; }
+      logEv('鏡頭無新影格，重開'); restartCam();
+    }
   }
   function ensureModels() {
     if (modelsReady || modelsLoading || !window.faceapi) return modelsLoading;
+    lastModelTry = Date.now();
     var base = new URL('.', location.href).href.replace(/\/$/, '');
     modelsLoading = Promise.all([
       faceapi.nets.ssdMobilenetv1.loadFromUri(base),
       faceapi.nets.faceLandmark68Net.loadFromUri(base),
       faceapi.nets.faceRecognitionNet.loadFromUri(base)
-    ]).then(function () { modelsReady = true; if (cur === 'admin') renderAdminStat(); })
+    ]).then(function () { modelsReady = true; if (stream && !camErr) camMsg('📷 看著鏡頭也能簽到'); if (cur === 'admin') renderAdminStat(); })
       .catch(function (e) { modelsLoading = null; camMsg('辨識模型載入失敗'); adminMsg('辨識模型載入失敗：' + (e && e.message || e), 'warn'); });
     return modelsLoading;
   }
 
   async function loop(gen) {
     var opts = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.5 });
-    while (stream && gen === camGen) {
+    while (stream && gen === camGen && !document.hidden) {
       var admin = cur === 'admin', home = cur === 'home' && !busy && faceActive();
       if (!modelsReady || !(admin || home)) { await sleep(300); continue; }
       var v = $(admin ? 'v2' : 'v'), ov = $(admin ? 'ov2' : 'ov');
-      if (!v.videoWidth) { await sleep(200); continue; }
+      if (v.paused || v.readyState < 2 || !v.videoWidth || !stream.getVideoTracks().some(function (t) { return t.readyState === 'live' && !t.muted; })) { await sleep(200); continue; }
       var t0 = performance.now(), f = null;
-      try { f = await faceapi.detectSingleFace(v, opts).withFaceLandmarks().withFaceDescriptor(); detErrs = 0; }
+      try {
+        f = await faceapi.detectSingleFace(v, opts).withFaceLandmarks().withFaceDescriptor();
+        if (!stream || gen !== camGen || document.hidden) break;
+        if (v !== visibleVideo() || v.paused || v.readyState < 2 ||
+            !stream.getVideoTracks().some(function (t) { return t.readyState === 'live' && !t.muted; })) continue;
+        if (f && f.detection.score < MIN_SCORE) f = null;
+        var size = f ? f.detection.box.width / v.videoWidth : 0;
+        drawBox(ov, v, f, size);
+        detErrs = 0;
+      }
       catch (e) {   // 辨識一直出錯（iPad 睡眠後繪圖資源被收走）→ 重新整理頁面
+        if (!stream || gen !== camGen || document.hidden) break;
         if (++detErrs >= 5) { detErrs = 0; revive('辨識程式出錯', true); }
         await sleep(1000); continue;
       }
       if (!stream || gen !== camGen) break;
       times.push(performance.now() - t0); if (times.length > 20) times.shift();
-      if (f && f.detection.score < MIN_SCORE) f = null;
-      var size = f ? f.detection.box.width / v.videoWidth : 0;
-      drawBox(ov, v, f, size);
       if (cur === 'admin' && admin) enrFrame(f, size);
       else if (cur === 'home' && home) recFrame(f, size);
       await sleep(f ? 60 : 250);
@@ -488,7 +616,8 @@
   }
   function drawBox(ov, v, f, size) {
     ov.width = v.videoWidth; ov.height = v.videoHeight;
-    var g = ov.getContext('2d'); g.clearRect(0, 0, ov.width, ov.height);
+    var g = ov.getContext('2d'); if (!g) throw new Error('CanvasUnavailable');
+    g.clearRect(0, 0, ov.width, ov.height);
     if (ov.id === 'ov') $('camv').classList.toggle('seen', !!f && size >= MIN_FACE);
     if (!f) return;
     var b = f.detection.box; g.lineWidth = Math.max(4, ov.width / 160);
@@ -668,10 +797,8 @@
   window.addEventListener('resize', pager);
   $('back').onclick = goHome; $('home2').onclick = goHome; $('bhome').onclick = goHome; $('undo').onclick = undo;
   $('retry').onclick = function () { if (retryFn) retryFn(); };
-  // ===== iPad 蓋上／鎖定再打開：自動恢復 =====
-  // 鎖定時 iOS 會關掉鏡頭、暫停影片，辨識用的繪圖資源也可能被收走，
-  // 所以回到畫面時直接重新整理頁面（等於關掉視窗重開）；登錄的臉和設定都存在 iPad 裡，不會不見。
-  var hiddenAt = 0, beat = Date.now(), reloading = false;
+  // ===== iPad 鎖定／喚醒：重新開鏡頭，不在每次切回前景時重整網頁 =====
+  var beat = Date.now(), lastResume = -1e20, reloading = false;
   function ssGet(k) { try { return sessionStorage.getItem(k) || ''; } catch (e) { return ''; } }
   function revive(why, guard) {
     if (reloading || document.hidden) return;
@@ -687,20 +814,28 @@
     } catch (e) {}
     location.reload();
   }
+  function resumeCamera(reason, forceRestart) {
+    if (document.hidden) return;
+    var now = Date.now();
+    if (forceRestart && now - lastResume < 750) return;
+    lastResume = now; beat = now;
+    logEv(reason);
+    if (forceRestart && (stream || pending)) restartCam(); else camWanted();
+    load(); keepAwake();
+  }
   document.addEventListener('visibilitychange', function () {
-    if (document.hidden) { hiddenAt = Date.now(); logEv('畫面關上'); stopCam(); releaseAwake(); return; }
-    var away = hiddenAt ? Math.round((Date.now() - hiddenAt) / 1000) : 0;
-    logEv('畫面打開（關了 ' + away + ' 秒）');
-    if (away > 3) { revive('iPad 再打開'); return; }
-    hiddenAt = 0; load(); camWanted(); keepAwake();
+    if (document.hidden) { logEv('畫面關上'); stopCam(); releaseAwake(); return; }
+    resumeCamera('畫面打開', false);
   });
-  window.addEventListener('pageshow', function (e) { if (e.persisted) revive('iPad 再打開'); });
-  // 計時器停了很久＝iPad 剛從睡眠醒來（有時候不會發出上面的事件）。
-  // 剛開頁面時辨識程式暖機也會卡住幾秒，所以要停超過 30 秒才算睡眠。
-  window.addEventListener('focus', function () { if (Date.now() - beat > 30000) revive('從睡眠醒來'); });
+  window.addEventListener('pagehide', function () { stopCam(); releaseAwake(); });
+  window.addEventListener('pageshow', function (e) { if (e.persisted) resumeCamera('回到簽到頁', false); });
+  window.addEventListener('focus', function () {
+    if (Date.now() - beat > 15000) resumeCamera('從睡眠醒來', true);
+    else if (!document.hidden && !retryTimer) camWanted();
+  });
   setInterval(function () {
     var now = Date.now(), gap = now - beat; beat = now;
-    if (gap > 30000) { logEv('暫停了 ' + Math.round(gap / 1000) + ' 秒'); revive('從睡眠醒來'); }
+    if (gap > 15000) resumeCamera('從睡眠醒來', true);
   }, 2000);
   setInterval(camHealth, 3000);
 
