@@ -26,7 +26,7 @@
   function sleep(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
   function lsGet(k, def) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : def; } catch (e) { return def; } }
   function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
-  var VERSION = '12/09-5';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
+  var VERSION = '12/09-7';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
   // 鏡頭／睡眠相關的最近 12 件事，存在 iPad 裡（重新整理也留著），工作人員設定看得到
   function logEv(t) {
     var d = new Date(), a = lsGet('minsheng-door-events', []) || [];
@@ -112,6 +112,7 @@
   function showErr(t) { $('err').textContent = t; $('err').hidden = !t; }
 
   function show(v) {
+    if (cur !== v) resetGate();
     cur = v;
     ['setup', 'home', 'pick', 'done', 'board', 'admin'].forEach(function (n) { $('v-' + n).hidden = n !== v; });
     $('bar').hidden = v === 'home' || v === 'setup';
@@ -397,7 +398,7 @@
     if (msgTimer && !holdMs) return;           // 「已簽到」這類訊息先顯示完
     clearTimeout(msgTimer); msgTimer = null;
     $('camMsg').textContent = t; $('camMsg').className = ok ? 'ok' : '';
-    if (holdMs) msgTimer = setTimeout(function () { msgTimer = null; $('camMsg').textContent = '📷 看著鏡頭也能簽到'; $('camMsg').className = ''; }, holdMs);
+    if (holdMs) msgTimer = setTimeout(function () { msgTimer = null; $('camMsg').textContent = '📷 站進白框、看著鏡頭也能簽到'; $('camMsg').className = ''; }, holdMs);
   }
 
   // 應用程式回到前景才開鏡頭。權限被拒時，保留點姓名與手動重開。
@@ -554,6 +555,8 @@
     if (cur === 'admin') renderAdminStat();
   }
   function stopCam() {
+    resetGate();
+    if (enr) abortEnrollment('相機中斷，本輪未儲存。請重新按「登錄」。');
     ++cameraTicket; ++camGen; pending = null; clearTimeout(retryTimer); retryTimer = null; detRun = null; firstFrameAt = 0;
     var old = stream; stream = null; stopTracks(old);
     ['v', 'v2'].forEach(function (id) { $(id).srcObject = null; });
@@ -601,7 +604,7 @@
       if (first) {
         firstFrameAt = now; if (!v.requestVideoFrameCallback) steadySince = now;
         camErr = ''; retryButton(false); logEv('相機畫面已恢復');
-        camMsg(modelsReady ? '📷 看著鏡頭也能簽到' : '載入辨識程式…', false, 0);
+        camMsg(modelsReady ? '📷 站進白框、看著鏡頭也能簽到' : '載入辨識程式…', false, 0);
       } else if (now - steadySince >= 10000 && (camFails || noFrame.length)) {
         camFails = 0; noFrame = [];     // 畫面「連續」正常 10 秒（中間沒斷），才把之前的故障紀錄清掉
       }
@@ -622,29 +625,35 @@
       faceapi.nets.ssdMobilenetv1.loadFromUri(base),
       faceapi.nets.faceLandmark68Net.loadFromUri(base),
       faceapi.nets.faceRecognitionNet.loadFromUri(base)
-    ]).then(function () { modelsReady = true; if (stream && !camErr) camMsg('📷 看著鏡頭也能簽到'); if (cur === 'admin') renderAdminStat(); })
+    ]).then(function () { modelsReady = true; if (stream && !camErr) camMsg('📷 站進白框、看著鏡頭也能簽到'); if (cur === 'admin') renderAdminStat(); })
       .catch(function (e) { modelsLoading = null; camMsg('辨識模型載入失敗'); adminMsg('辨識模型載入失敗：' + (e && e.message || e), 'warn'); });
     return modelsLoading;
   }
 
   async function loop(gen) {
     var opts = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.5, maxResults: 4 });   // 最多同時看 4 張臉
+    var analyzedVideo = null, analyzedFrame = -1;
     while (stream && gen === camGen && !document.hidden) {
       var admin = cur === 'admin', home = cur === 'home' && !busy && faceActive();
       if (!modelsReady || !(admin || home)) { await sleep(300); continue; }
       var v = $(admin ? 'v2' : 'v'), ov = $(admin ? 'ov2' : 'ov');
       if (v.paused || v.readyState < 2 || !v.videoWidth || !stream.getVideoTracks().some(function (t) { return t.readyState === 'live' && !t.muted; })) { await sleep(200); continue; }
-      var t0 = performance.now(), f = null, faces = [];
+      var mark = frameMark(v);
+      if (!(mark > 0) || (v === analyzedVideo && mark === analyzedFrame)) { await sleep(100); continue; }
+      analyzedVideo = v; analyzedFrame = mark;
+      var t0 = performance.now(), f = null, selected, faces = [];
       try {
         detRun = { gen: gen, at: Date.now() };
         faces = await faceapi.detectAllFaces(v, opts).withFaceLandmarks().withFaceDescriptors();
-        f = pickNearest(faces);
         if (detRun && detRun.gen === gen) detRun = null;
         if (!stream || gen !== camGen || document.hidden) break;
         if (v !== visibleVideo() || v.paused || v.readyState < 2 ||
             !stream.getVideoTracks().some(function (t) { return t.readyState === 'live' && !t.muted; })) continue;
+        if (!admin && (cur !== 'home' || busy || !faceActive())) continue;
+        selected = selectZoneFace(faces, v.videoWidth, v.videoHeight, admin, Date.now());
+        f = selected.face;
         var size = f ? f.detection.box.width / v.videoWidth : 0;
-        drawBox(ov, v, f, size, faces);
+        drawBox(ov, v, f, selected.state);
         detErrs = 0;
       }
       catch (e) {   // 辨識一直出錯（iPad 睡眠後繪圖資源被收走）→ 重新整理頁面
@@ -655,56 +664,121 @@
       }
       if (!stream || gen !== camGen) break;
       times.push(performance.now() - t0); if (times.length > 20) times.shift();
-      if (cur === 'admin' && admin) enrFrame(f, size);
-      else if (cur === 'home' && home) recFrame(f, size);
+      if (cur === 'admin' && admin) applyEnrollmentFrame(selected, size);
+      else if (cur === 'home' && home) applyZoneResult(selected);
       await sleep(f ? 60 : 250);
     }
   }
-  // 畫面裡有好幾個人（一起進門、家屬陪同）：只認離鏡頭最近的那位，也就是臉最大的。
-  // 只比「是一張臉」把握夠高的：至少 MIN_SCORE，而且跟最有把握的那張差不到 0.2，
-  // 免得把衣服花紋、海報誤當成一張很大的臉。
-  function pickNearest(faces) {
-    var ok = (faces || []).filter(function (x) { return x.detection.score >= MIN_SCORE; });
-    if (!ok.length) return null;
-    var best = Math.max.apply(null, ok.map(function (x) { return x.detection.score; }));
-    ok = ok.filter(function (x) { return x.detection.score >= best - 0.2; });
-    ok.sort(function (a, b) { return b.detection.box.width - a.detection.box.width; });
-    return ok[0];
+  // ===== 白框：只認站在框裡的那一位 =====
+  // 框在畫面中央（左右對稱，鏡像不影響），現場把它對準地上的站立貼紙。
+  // 簽到：框裡只有一位、同一張臉連續穩定出現，才開始比對；比對要連續 3 次都認成同一人才簽到。
+  //       框裡同時兩位 → 清掉累積、不簽；其中一位離開後，留下的那位重新開始算。框外的人不管。
+  // 登錄：畫面裡不只一位就暫停取樣；人換了或離開了，這一輪整個不存，要工作人員再按一次「登錄」。
+  var ZONE = { x: .30, y: .13, w: .40, h: .75 };
+  var ZONE_STABLE_MS = 650;    // 進框後要穩定這麼久才比對
+  var ZONE_GAP_MS = 1200;      // 框裡的人偶爾一兩格沒偵測到（眨眼、轉頭），這段時間內當作他還在
+  var SAME_FACE = 0.45;        // 跟上一格比，臉部特徵差這麼多以內才算同一個人（換人通常差 0.6 以上）
+  var targetTrack = null;
+  function resetGate() { targetTrack = null; hist = []; }
+  function abortEnrollment(msg) { if (enr) { enr = null; adminMsg(msg, 'warn'); } }
+  function inZone(box, w, h) {
+    var cx = (box.x + box.width / 2) / w, cy = (box.y + box.height / 2) / h;
+    return cx >= ZONE.x && cx <= ZONE.x + ZONE.w && cy >= ZONE.y && cy <= ZONE.y + ZONE.h;
   }
-  // 正在認的那位：綠框（太遠是黃框）；其他人：細的灰框，不會被簽到
-  function drawBox(ov, v, f, size, faces) {
+  function goodDesc(f) { return f.descriptor && f.descriptor.length === 128 && Array.prototype.every.call(f.descriptor, Number.isFinite); }
+  function continuesTrack(track, face, now) {
+    var a = track.box, b = face.detection.box, ratio = b.width / a.width;
+    var dx = (b.x + b.width / 2) - (a.x + a.width / 2), dy = (b.y + b.height / 2) - (a.y + a.height / 2);
+    return now - track.last <= ZONE_GAP_MS && ratio >= .60 && ratio <= 1.65 &&
+      Math.hypot(dx, dy) < Math.max(a.width, b.width) * .72 && goodDesc(face) && dist(track.desc, face.descriptor) <= SAME_FACE;
+  }
+  function follow(track, face, now) { track.box = face.detection.box; track.desc = Array.from(face.descriptor); track.last = now; track.n++; }
+  function selectZoneFace(faces, w, h, admin, now) {
+    var none = function (state) { return { state: state, face: null }; };
+    // 只算「真的像臉、而且不是遠處小小一張」的：遠處路人、海報、衣服花紋不算
+    var real = (faces || []).filter(function (f) { return f && f.detection && f.detection.box && f.detection.score >= MIN_SCORE; });
+    if (admin) {
+      var near = real.filter(function (f) { return f.detection.box.width / w >= MIN_FACE; });
+      if (near.length > 1) {
+        // 登錄時畫面裡不只一位：暫停取樣；原本那位還在，就繼續跟著他（陪同者退開後可以接著拍）
+        if (targetTrack) { var same = near.filter(function (f) { return continuesTrack(targetTrack, f, now); })[0]; if (same) follow(targetTrack, same, now); }
+        return none('admin-multi');
+      }
+    }
+    var inside = real.filter(function (f) { return inZone(f.detection.box, w, h) && f.detection.box.width / w >= MIN_FACE * 0.7; });
+    if (!admin && inside.length > 1) { targetTrack = null; hist = []; return none('multi'); }
+    if (!inside.length) {
+      if (targetTrack && now - targetTrack.last <= ZONE_GAP_MS) return none('gap');
+      var had = !!targetTrack; targetTrack = null; hist = [];
+      return none(had ? 'lost' : 'empty');
+    }
+    var f = inside[0];
+    if (!goodDesc(f)) return none('low-quality');
+    if (targetTrack && !continuesTrack(targetTrack, f, now)) { targetTrack = null; hist = []; return none('changed'); }
+    if (f.detection.box.width / w < MIN_FACE) {   // 在框裡但站太遠：先跟著，等他走近
+      if (targetTrack) follow(targetTrack, f, now);
+      return none('far');
+    }
+    if (!targetTrack) targetTrack = { box: f.detection.box, desc: Array.from(f.descriptor), since: now, last: now, n: 0 };
+    follow(targetTrack, f, now);
+    if (targetTrack.n < 3 || now - targetTrack.since < ZONE_STABLE_MS) return none('steady');
+    return { state: 'ready', face: f };
+  }
+  function drawBox(ov, v, f, state) {
     ov.width = v.videoWidth; ov.height = v.videoHeight;
     var g = ov.getContext('2d'); if (!g) throw new Error('CanvasUnavailable');
     g.clearRect(0, 0, ov.width, ov.height);
-    if (ov.id === 'ov') $('camv').classList.toggle('seen', !!f && size >= MIN_FACE);
-    (faces || []).forEach(function (x) {
-      if (x === f || x.detection.score < MIN_SCORE) return;
-      var o = x.detection.box; g.lineWidth = Math.max(2, ov.width / 400);
-      g.strokeStyle = 'rgba(255,255,255,.7)'; g.strokeRect(o.x, o.y, o.width, o.height);
-    });
+    if (ov.id === 'ov') $('camv').classList.toggle('seen', state === 'ready');
+    g.lineWidth = Math.max(4, ov.width / 165);
+    g.strokeStyle = '#17202a';
+    g.strokeRect(ZONE.x * ov.width, ZONE.y * ov.height, ZONE.w * ov.width, ZONE.h * ov.height);
+    g.lineWidth = Math.max(2, ov.width / 330);
+    g.strokeStyle = state === 'multi' || state === 'admin-multi' ? '#ffd34f' : '#ffffff';
+    g.strokeRect(ZONE.x * ov.width, ZONE.y * ov.height, ZONE.w * ov.width, ZONE.h * ov.height);
     if (!f) return;
-    var b = f.detection.box; g.lineWidth = Math.max(4, ov.width / 160);
-    g.strokeStyle = size < MIN_FACE ? '#f2a20a' : '#2f9e5f'; g.strokeRect(b.x, b.y, b.width, b.height);
+    var b = f.detection.box;
+    g.lineWidth = Math.max(4, ov.width / 160); g.strokeStyle = '#2f9e5f';
+    g.strokeRect(b.x, b.y, b.width, b.height);
   }
-
-  var missSince = 0, hintAt = 0;
-  function recFrame(f, size) {
-    var now = Date.now();
-    if (!f) { if (now - lastSeen > 1500) { hist = []; missSince = 0; } return; }
-    lastSeen = now;
-    if (size < MIN_FACE) { camMsg('請靠近一點'); return; }
-    var r = match(Array.from(f.descriptor));
-    if (!r) return;
-    // 看到臉、距離也夠，3 秒都認不出來：多半是口罩或帽子遮住了
-    if (r.pass) missSince = 0;
-    else if (!missSince) missSince = now;
-    else if (now - missSince > 3000 && now - hintAt > 10000) { hintAt = now; camMsg('還認不出來：口罩請拉到下巴、帽子往上推，看著鏡頭', false, 5000); }
-    var key = r.pass ? r.a.id : '-';
-    hist.push(key); if (hist.length > WIN) hist.shift();
-    var cnt = hist.filter(function (k) { return k === key; }).length;
-    if (!(r.pass && cnt >= NEED)) return;
+  function applyEnrollmentFrame(sel, size) {
+    if (!enr) return;
+    var n = enr.got.length;
+    if ((sel.state === 'changed' || sel.state === 'lost') && n) {
+      abortEnrollment('人換了或離開了，這一輪沒有儲存。請確認是本人後，再按一次「登錄」。'); return;
+    }
+    if (sel.state === 'admin-multi') { adminMsg('畫面裡不只一個人，先暫停：請陪同的人退到鏡頭外（' + n + '/5）', 'warn'); return; }
+    if (sel.state === 'ready') { enrFrame(sel.face, size); return; }
+    if (sel.state === 'steady' || sel.state === 'gap') return;
+    if (sel.state === 'far') { adminMsg('請靠近一點（' + n + '/5）'); return; }
+    enrFrame(null, 0);
+  }
+  var missSince = 0;
+  function applyZoneResult(result) {
+    if (result.state === 'gap') return;                 // 漏一格：什麼都不改，等下一格
+    if (result.state !== 'ready') {
+      missSince = 0; hist = [];
+      if (result.state === 'multi') camMsg('一次一位：請一位先退出白框');
+      else if (result.state === 'changed') camMsg('換人了，請看著鏡頭稍等一下');
+      else if (result.state === 'steady') camMsg('請看著鏡頭，稍等一下');
+      else if (result.state === 'far') camMsg('請靠近一點');
+      else if (result.state === 'low-quality') camMsg('請對準白框看鏡頭，或點姓名簽到');
+      else camMsg('📷 站進白框、看著鏡頭也能簽到');
+      return;
+    }
+    var now = Date.now(), r = match(Array.from(result.face.descriptor));
+    if (!r || !r.pass) {
+      hist = [];
+      if (!missSince) missSince = now;
+      if (now - missSince > 2500) camMsg('還認不出來：請看著鏡頭，或點自己的名字簽到');
+      return;
+    }
+    missSince = 0;
+    var key = r.a.id;
+    if (hist.length && hist[hist.length - 1] !== key) hist = [];
+    hist.push(key);
+    if (hist.length < NEED) return;
     hist = [];
-    var p = find(r.a.id);
+    var p = find(key);
     if (!p) return;
     if (blocked[p.id] && now < blocked[p.id]) { camMsg('請點自己的名字簽到', false, 4000); return; }
     if (p.time) { camMsg('✓ ' + p.name + ' 今天 ' + p.time + ' 已經簽到了', true, 4000); return; }
@@ -726,7 +800,7 @@
   });
   tt.addEventListener('pointercancel', function () { clearTimeout(pressT); });
   var aFilter = '全部', aSel = null;
-  function openAdmin() { if (busy) return; clearTimeout(timer); enr = null; aSel = null; show('admin'); renderAdmin(); adminMsg('右邊選一位學員按「登錄」，請他正對鏡頭、拿下口罩。'); }
+  function openAdmin() { if (busy) return; clearTimeout(timer); enr = null; aSel = null; show('admin'); renderAdmin(); adminMsg('先確認本人，畫面只留一位，再按「登錄」。需要戴口罩時可改點姓名。'); }
   function adminMsg(t, cls) { var el = $('aMsg'); el.textContent = t; el.className = 'amsg' + (cls ? ' ' + cls : ''); }
   function renderAdminStat() {
     var ids = enrolledIds(), inRoster = people.filter(function (p) { return FACES[p.id] && FACES[p.id].d.length; }).length;
@@ -786,6 +860,7 @@
   function enrStart(p) {
     if (!stream) { adminMsg('鏡頭還沒開啟：' + (camErr || '請稍等幾秒再按'), 'warn'); startCam(); return; }
     if (!modelsReady) { adminMsg('辨識程式還在載入，請稍等幾秒再按', 'warn'); return; }
+    resetGate();
     enr = { id: p.id, name: p.name, got: [], last: 0, start: Date.now() };
     aSel = p.id; renderAdmin();
     adminMsg('請 ' + p.name + ' 正對 iPad、看著螢幕…（0/5）');
@@ -812,12 +887,14 @@
       if (id === e.id) return;
       FACES[id].d.forEach(function (d) { e.got.forEach(function (x) { var v = dist(x, d); if (!near || v < near.d) near = { id: id, d: v }; }); });
     });
+    if (near && near.d < TH) {
+      adminMsg('這批臉部資料與其他人太像，未儲存；舊資料不變。請確認身分後重新登錄。', 'warn');
+      return;
+    }
     var old = FACES[e.id] ? FACES[e.id].d : [];
     FACES[e.id] = { n: e.name, d: old.concat(e.got).slice(-MAX_PER_PERSON) };
     saveFaces(); rebuildGallery(); renderAdmin(); camWanted();
-    if (near && near.d < TH) {
-      var who = find(near.id); adminMsg('⚠ 已存，但這張臉和「' + (who ? who.name : near.id) + '」很像（' + near.d.toFixed(2) + '）。請確認沒有選錯人；選錯了就按「刪除」重來。', 'warn');
-    } else adminMsg('✔ ' + e.name + ' 登錄完成（共 ' + FACES[e.id].d.length + ' 筆）', 'ok');
+    adminMsg('✔ ' + e.name + ' 登錄完成（共 ' + FACES[e.id].d.length + ' 筆）', 'ok');
   }
   // 測試頁（facetest）登錄過的人：姓名和名單完全相同才匯入
   function testImportable() {
