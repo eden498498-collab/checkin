@@ -91,13 +91,29 @@ h2 { margin:0; font-size:2.2rem; font-weight:900; }
 .grid { --rows:2; touch-action:none; /* 名單的上下滑動由程式處理：一次換一頁 */ flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; display:grid; align-content:start;
   grid-template-columns:repeat(3,1fr); grid-auto-rows:calc((100% - 14px * var(--rows)) / var(--rows)); gap:14px; padding:0 2px 14px; }
 @media (orientation:portrait) { .grid { --rows:3; grid-template-columns:repeat(2,1fr); } }
+/* 直放的 iPad：上面那排按鈕擠成一行，名單可以多一點高度 */
+@media (orientation:portrait) and (min-width:761px) {
+  #v-pick .row { gap:10px; }
+  #v-pick .chips { flex-wrap:nowrap; gap:8px; }
+  #v-pick .chip { padding:8px 16px; font-size:1.4rem; white-space:nowrap; flex:none; }
+  #v-pick .ghost { padding:10px 10px; font-size:1.3rem; white-space:nowrap; flex:none; }
+  #v-pick .pager { gap:6px; }
+  #pg { min-width:48px; font-size:1.3rem; }
+}
+@media (orientation:portrait) and (min-width:761px) and (max-width:800px) {
+  #v-pick .chip { padding:8px 12px; font-size:1.3rem; }
+  #v-pick .ghost { padding:8px 8px; font-size:1.2rem; }
+}
 .person { background:#fff; border:3px solid var(--orange); border-radius:24px; padding:10px 6px 6px; position:relative; min-height:0;
   display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; }
 .av { width:120px; height:120px; border-radius:50%; background:var(--soft); display:grid; place-items:center; font-size:3.2rem; font-weight:800; color:var(--orange-d); overflow:hidden; flex:none; }
 .av img { width:100%; height:100%; object-fit:cover; display:block; }
-.person .av { height:calc(100% - 62px); width:auto; aspect-ratio:1 / 1; font-size:6rem; }
-.person .nm { font-size:2.5rem; font-weight:900; line-height:1.2; }
-.person .st { position:absolute; top:10px; right:10px; background:#fff; color:var(--ok-d); border-radius:99px; padding:2px 14px; font-size:1.6rem; font-weight:900; font-variant-numeric:tabular-nums; }
+/* 大頭照盡量大、名字小一點：照片高度＝格子高度扣掉一行名字（也不超過格子寬度） */
+.person { padding:6px 6px 4px; gap:0; container-type:size; }
+.person .av { height:calc(100% - 38px); width:auto; aspect-ratio:1 / 1; font-size:6rem; }
+.person .av { height:min(calc(100cqh - 36px), 100cqw); }
+.person .nm { font-size:1.6rem; font-weight:900; line-height:1.2; white-space:nowrap; margin-top:4px; }
+.person .st { position:absolute; top:8px; right:8px; background:#fff; color:var(--ok-d); border-radius:99px; padding:2px 12px; font-size:1.35rem; font-weight:900; font-variant-numeric:tabular-nums; }
 .person.in { background:var(--ok); border-color:var(--ok-d); color:#fff; box-shadow:none; transform:translateY(4px); }
 
 /* 結果頁：處理中（橘）→ 成功（綠）或 失敗（紅） */
@@ -144,9 +160,10 @@ h2 { margin:0; font-size:2.2rem; font-weight:900; }
   #pg { font-size:1.15rem; min-width:48px; }
   .grid { gap:10px; padding-bottom:10px; }
   .person { border-radius:18px; padding:6px 4px 4px; }
-  .person .av { height:calc(100% - 38px); font-size:3rem; }
-  .person .nm { font-size:1.45rem; }
-  .person .st { top:6px; right:6px; padding:1px 8px; font-size:1rem; }
+  .person .av { height:calc(100% - 26px); font-size:3rem; }
+  .person .av { height:min(calc(100cqh - 27px), 100cqw); }
+  .person .nm { font-size:1.15rem; margin-top:2px; }
+  .person .st { top:6px; right:6px; padding:1px 8px; font-size:.95rem; }
   .lab { font-size:1.3rem; }
   .bl { grid-template-columns:repeat(auto-fill,minmax(110px,1fr)); gap:8px; }
   .bp .av { width:76px; height:76px; font-size:2rem; }
@@ -359,6 +376,6 @@ input.txt { font:inherit; font-size:1.1rem; padding:12px 14px; border-radius:14p
 </section>
 
 <script src="face-api.js"></script>
-<script src="app.js?v=1209-7"></script>
+<script src="app.js?v=1210-1"></script>
 </body>
 </html>

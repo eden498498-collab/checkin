@@ -26,7 +26,7 @@
   function sleep(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
   function lsGet(k, def) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : def; } catch (e) { return def; } }
   function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
-  var VERSION = '12/09-7';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
+  var VERSION = '12/10-1';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
   // 鏡頭／睡眠相關的最近 12 件事，存在 iPad 裡（重新整理也留著），工作人員設定看得到
   function logEv(t) {
     var d = new Date(), a = lsGet('minsheng-door-events', []) || [];
