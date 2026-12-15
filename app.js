@@ -26,13 +26,32 @@
   function sleep(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
   function lsGet(k, def) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : def; } catch (e) { return def; } }
   function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
-  var VERSION = '12/10-1';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
+  var VERSION = '12/15-2';   // 工作人員設定會顯示，用來確認 iPad 已經換成新版
   // 鏡頭／睡眠相關的最近 12 件事，存在 iPad 裡（重新整理也留著），工作人員設定看得到
   function logEv(t) {
     var d = new Date(), a = lsGet('minsheng-door-events', []) || [];
     a.push(pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + ' ' + t);
     lsSet('minsheng-door-events', a.slice(-12));
   }
+
+  // 辨識程式檔（face-api.js，1.3 MB）沒有載入或不能執行：記下原因，換個網址重新下載（避開 iPad 裡壞掉的暫存）
+  var faTries = 0, faLoading = false, faAt = 0;
+  function browserVer() { var m = /Version\/([\d.]+)/.exec(navigator.userAgent); return m ? 'Safari ' + m[1] : navigator.userAgent.slice(0, 50); }
+  window.addEventListener('error', function (e) {
+    if (e && e.filename && /face-api/.test(e.filename)) logEv('辨識程式檔錯誤：' + String(e.message).slice(0, 60) + '（' + browserVer() + '）');
+  });
+  function loadFaceApi() {
+    if (window.faceapi || faLoading || Date.now() - faAt < 30000 || faTries >= 20) return;
+    faLoading = true; faAt = Date.now(); faTries++;
+    logEv('辨識程式檔沒有載入' + (window.__faErr ? '（下載失敗）' : '') + '，重新下載（第 ' + faTries + ' 次）');
+    var s = document.createElement('script');
+    s.src = 'face-api.js?r=' + Date.now();
+    s.onload = function () { faLoading = false; logEv(window.faceapi ? '辨識程式檔重新下載成功' : '辨識程式檔下載了，但這台 iPad 不能執行（' + browserVer() + '）'); };
+    s.onerror = function () { faLoading = false; logEv('辨識程式檔下載失敗（網路？）'); };
+    document.head.appendChild(s);
+  }
+  setInterval(loadFaceApi, 5000);
+  setTimeout(loadFaceApi, 1500);
 
   var CFG = lsGet(K_CFG, {}) || {};
   if (CFG.faceOn === undefined) CFG.faceOn = true;
@@ -590,9 +609,17 @@
     syncVideo();
     if (permissionHint) return;
     if (!modelsReady && !modelsLoading && Date.now() - lastModelTry >= 8000) ensureModels();
-    // 辨識程式載入 45 秒都沒回來（網路卡住）→ 重新整理；剛整理過就只重新載入
-    if (!modelsReady && modelsLoading && now - lastModelTry > 45000) {
-      modelsLoading = null; revive('辨識程式載入沒有回應', true); return;
+    if (!modelsReady && modelsLoading) {
+      // 下載中：網路慢沒關係，40 秒完全沒收到資料才重新下載（不重新整理網頁，已下載的檔案留著）
+      if (dl.phase === 'dl' && now - dl.lastByteAt > 40000) {
+        logEv('辨識檔下載 40 秒沒有進度，重新下載');
+        try { dl.ctrl && dl.ctrl.abort(); } catch (e) {}
+        dl = { phase: '' }; modelsLoading = null; lastModelTry = now - 8000;
+        return;
+      }
+      // 檔案都到了，啟動辨識程式卻 45 秒沒回來 → 重新整理（2 分鐘內最多一次）
+      if (dl.phase === 'init' && now - dl.initAt > 45000) { modelsLoading = null; dl = { phase: '' }; revive('辨識程式啟動沒有回應', true); return; }
+      if (!camErr && !permissionHint && !msgTimer) camMsg(modelText(), false, 0);
     }
     if (late) { lastFrameAt = now; return; }   // 這次檢查本身遲到了（辨識程式暖機會卡住畫面幾秒），不算沒畫面
     // 鏡頭有畫面，但辨識超過 20 秒沒回來（綠框不會出現）→ 重新整理（會等簽到寫完）
@@ -604,7 +631,7 @@
       if (first) {
         firstFrameAt = now; if (!v.requestVideoFrameCallback) steadySince = now;
         camErr = ''; retryButton(false); logEv('相機畫面已恢復');
-        camMsg(modelsReady ? '📷 站進白框、看著鏡頭也能簽到' : '載入辨識程式…', false, 0);
+        camMsg(modelsReady ? '📷 站進白框、看著鏡頭也能簽到' : modelText(), false, 0);
       } else if (now - steadySince >= 10000 && (camFails || noFrame.length)) {
         camFails = 0; noFrame = [];     // 畫面「連續」正常 10 秒（中間沒斷），才把之前的故障紀錄清掉
       }
@@ -617,16 +644,86 @@
       }
     }
   }
+  // 辨識檔約 12.5 MB。下載好的存在 iPad 裡（Cache Storage），之後開機不用再下載。
+  // 網路慢不算卡住：只有「40 秒完全沒有收到資料」才重新下載，已下載好的檔案不會重下。
+  var MODEL_CACHE = 'minsheng-door-models-v1', MODEL_BYTES = 12474162;
+  var MODELS = [['ssdMobilenetv1', 'ssd_mobilenetv1_model'], ['faceLandmark68Net', 'face_landmark_68_model'], ['faceRecognitionNet', 'face_recognition_model']];
+  var dl = { phase: '', got: 0, cached: 0, lastByteAt: 0, initAt: 0, ctrl: null, t0: 0 };
+  function modelText() {
+    if (dl.phase === 'dl' && dl.got > 0) return '下載辨識檔 ' + Math.min(99, Math.round((dl.got + dl.cached) * 100 / MODEL_BYTES)) + '%（第一次比較久，請稍等）';
+    if (dl.phase === 'init') return '辨識程式啟動中…';
+    return '載入辨識程式…';
+  }
+  async function openModelCache() { try { return window.caches ? await caches.open(MODEL_CACHE) : null; } catch (e) { return null; } }
+  async function modelFile(cache, url, binary) {
+    if (cache) {
+      try { var hit = await cache.match(url); if (hit) { var b0 = await hit.arrayBuffer(); dl.cached += b0.byteLength; return b0; } } catch (e) {}
+    }
+    var res = await fetch(url, dl.ctrl ? { signal: dl.ctrl.signal } : {});
+    if (!res.ok) throw new Error('HTTP ' + res.status + '：' + url.split('/').pop());
+    var want = +(res.headers.get('content-length') || 0), buf;
+    if (res.body && res.body.getReader) {
+      var reader = res.body.getReader(), parts = [], n = 0;
+      for (;;) {
+        var r = await reader.read();
+        if (r.done) break;
+        parts.push(r.value); n += r.value.length; dl.got += r.value.length; dl.lastByteAt = Date.now();
+      }
+      var u = new Uint8Array(n), o = 0;
+      parts.forEach(function (c) { u.set(c, o); o += c.length; });
+      buf = u.buffer;
+    } else { buf = await res.arrayBuffer(); dl.got += buf.byteLength; dl.lastByteAt = Date.now(); }
+    // 有些伺服器傳壓縮過的檔案，content-length 會比實際小；只擋「收到的比較少」
+    if (want && buf.byteLength < want) throw new Error('檔案沒有下載完整：' + url.split('/').pop());
+    if (cache) { try { await cache.put(url, new Response(buf.slice(0), { headers: { 'Content-Type': binary ? 'application/octet-stream' : 'application/json' } })); } catch (e) {} }
+    return buf;
+  }
   function ensureModels() {
     if (modelsReady || modelsLoading || !window.faceapi) return modelsLoading;
     lastModelTry = Date.now();
-    var base = new URL('.', location.href).href.replace(/\/$/, '');
-    modelsLoading = Promise.all([
-      faceapi.nets.ssdMobilenetv1.loadFromUri(base),
-      faceapi.nets.faceLandmark68Net.loadFromUri(base),
-      faceapi.nets.faceRecognitionNet.loadFromUri(base)
-    ]).then(function () { modelsReady = true; if (stream && !camErr) camMsg('📷 站進白框、看著鏡頭也能簽到'); if (cur === 'admin') renderAdminStat(); })
-      .catch(function (e) { modelsLoading = null; camMsg('辨識模型載入失敗'); adminMsg('辨識模型載入失敗：' + (e && e.message || e), 'warn'); });
+    var base = new URL('.', location.href).href;
+    dl = { phase: 'dl', got: 0, cached: 0, lastByteAt: Date.now(), initAt: 0, ctrl: window.AbortController ? new AbortController() : null, t0: Date.now() };
+    var mine = dl, canMap = !!(faceapi.tf && faceapi.tf.io && faceapi.tf.io.decodeWeights && faceapi.nets.ssdMobilenetv1.loadFromWeightMap);
+    modelsLoading = (async function () {
+      if (!canMap) {   // 舊版 face-api 沒有這些功能：照原本的方式載入
+        mine.phase = 'init'; mine.initAt = Date.now();
+        var b = base.replace(/\/$/, '');
+        await Promise.all(MODELS.map(function (m) { return faceapi.nets[m[0]].loadFromUri(b); }));
+        return;
+      }
+      var cache = await openModelCache(), maps = [];
+      for (var i = 0; i < MODELS.length; i++) {
+        var man = JSON.parse(new TextDecoder().decode(await modelFile(cache, base + MODELS[i][1] + '-weights_manifest.json', false)));
+        var specs = [], bufs = [];
+        for (var g = 0; g < man.length; g++) {
+          specs = specs.concat(man[g].weights);
+          for (var k = 0; k < man[g].paths.length; k++) bufs.push(new Uint8Array(await modelFile(cache, base + man[g].paths[k], true)));
+        }
+        var all = new Uint8Array(bufs.reduce(function (a, x) { return a + x.length; }, 0)), at = 0;
+        bufs.forEach(function (x) { all.set(x, at); at += x.length; });
+        maps.push([MODELS[i][0], specs, all.buffer]);
+      }
+      mine.phase = 'init'; mine.initAt = Date.now();
+      try {
+        maps.forEach(function (m) { faceapi.nets[m[0]].loadFromWeightMap(faceapi.tf.io.decodeWeights(m[2], m[1])); });
+      } catch (e) {   // 存在 iPad 裡的檔案壞了：清掉，下次重新下載
+        try { if (window.caches) await caches.delete(MODEL_CACHE); } catch (e2) {}
+        throw e;
+      }
+    })().then(function () {
+      if (dl !== mine) return;
+      modelsReady = true; dl.phase = 'done';
+      logEv('辨識程式載入完成（' + (mine.got ? '下載 ' + (mine.got / 1048576).toFixed(1) + ' MB' : '用 iPad 裡存好的檔案') + '，' + Math.round((Date.now() - mine.t0) / 1000) + ' 秒）');
+      if (stream && !camErr) camMsg('📷 站進白框、看著鏡頭也能簽到');
+      if (cur === 'admin') renderAdminStat();
+    }).catch(function (e) {
+      if (dl !== mine) return;   // 已經被看門狗換掉了
+      modelsLoading = null; dl.phase = '';
+      var msg = e && e.message || String(e);
+      logEv('辨識檔載入失敗：' + msg.slice(0, 40));
+      camMsg('辨識檔載入失敗，稍後自動再試');
+      adminMsg('辨識模型載入失敗：' + msg, 'warn');
+    });
     return modelsLoading;
   }
 
@@ -810,9 +907,9 @@
     $('aStat').textContent = [
       '已登錄 ' + inRoster + ' / ' + people.length + ' 位學員' + (ids.length > inRoster ? '（另有 ' + (ids.length - inRoster) + ' 位已不在名單上）' : ''),
       '刷臉時段 ' + hours()[0] + '–' + hours()[1] + '（現在' + (inHours() ? '在' : '不在') + '時段內）',
-      '鏡頭：' + (stream ? '已開啟' : camErr || '未開啟') + '；辨識程式：' + (modelsReady ? '已載入' : '載入中…') + (avg ? '；每次約 ' + avg + ' 毫秒' : ''),
+      '鏡頭：' + (stream ? '已開啟' : camErr || '未開啟') + '；辨識程式：' + (modelsReady ? '已載入' : !window.faceapi ? '程式檔沒有載入（已重試 ' + faTries + ' 次）' : modelText()) + (avg ? '；每次約 ' + avg + ' 毫秒' : ''),
       '標準：距離 ≤ ' + TH + '、差距 ≥ ' + MG + '、5 次中 ' + NEED + ' 次',
-      '程式版本：' + VERSION + '　上次自動重新整理：' + (ssGet('door_revive') || '沒有'),
+      '程式版本：' + VERSION + '（' + browserVer() + '）　上次自動重新整理：' + (ssGet('door_revive') || '沒有'),
       '最近紀錄：' + ((lsGet('minsheng-door-events', []) || []).slice(-6).join('、') || '沒有')
     ].join('\n');
     var t = testImportable();
